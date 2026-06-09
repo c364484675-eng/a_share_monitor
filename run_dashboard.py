@@ -1,0 +1,50 @@
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from as_monitor.dashboard import DashboardHTTPServer, DashboardService
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run the local A-share dashboard.")
+    parser.add_argument("--host", default="127.0.0.1", help="Host to bind.")
+    parser.add_argument("--port", type=int, default=8765, help="Port to bind.")
+    parser.add_argument(
+        "--sector-type",
+        choices=["concept", "industry"],
+        default="industry",
+        help="Default board universe shown in the dashboard.",
+    )
+    parser.add_argument("--top", type=int, default=8, help="Default number of boards shown.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    service = DashboardService()
+    server = DashboardHTTPServer(
+        (args.host, args.port),
+        service=service,
+        default_sector_type=args.sector_type,
+        default_top_n=args.top,
+    )
+    print(f"Dashboard running at http://{args.host}:{args.port}")
+    print("Press Ctrl+C to stop.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping dashboard...")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
