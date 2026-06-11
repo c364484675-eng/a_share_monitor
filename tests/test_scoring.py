@@ -35,11 +35,16 @@ class BoardScoringEngineTests(unittest.TestCase):
         strong = self.engine.score(self.snapshots[0], self.market)
         self.assertIn("板块扩散良好", strong.tags)
 
+    def test_attack_structure_prefers_limit_up_spread(self) -> None:
+        attack = self.engine.describe_attack_structure(self.snapshots[0])
+        self.assertEqual(attack["profile"], "涨停扩散")
+        self.assertGreaterEqual(attack["strength_score"], 70)
+
     def test_stock_scoring_prefers_strong_stock(self) -> None:
         strong = self.stock_engine.score(self.stock_snapshots[0], self.market)
         weak = self.stock_engine.score(self.stock_snapshots[2], self.market)
         self.assertGreater(strong.total_score, weak.total_score)
-        self.assertIn(strong.opportunity_level, {"可关注", "重点观察"})
+        self.assertIn(strong.opportunity_level, {"优先跟踪", "重点观察"})
 
 
 if __name__ == "__main__":

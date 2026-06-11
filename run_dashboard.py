@@ -10,6 +10,8 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from as_monitor.dashboard import DashboardHTTPServer, DashboardService
+from as_monitor.intraday_hotnews import IntradayHotNewsCollector
+from as_monitor.post_close_fetch import PostCloseReviewCollector
 
 
 def parse_args() -> argparse.Namespace:
@@ -28,7 +30,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    service = DashboardService()
+    service = DashboardService(
+        review_collector=PostCloseReviewCollector(),
+        intraday_collector=IntradayHotNewsCollector(),
+    )
     server = DashboardHTTPServer(
         (args.host, args.port),
         service=service,

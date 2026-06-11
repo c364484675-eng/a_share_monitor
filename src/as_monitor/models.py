@@ -110,6 +110,22 @@ class StockSnapshot:
     main_net_inflow_amount: float = 0.0
     main_net_inflow_ratio: float = 0.0
     data_source: str = "sample"
+    recent_5d_change: float = 0.0
+    recent_10d_change: float = 0.0
+    up_days_5d: int = 0
+    up_days_10d: int = 0
+    volume_ratio_5d: float = 0.0
+    volume_ratio_10d: float = 0.0
+    price_above_ma5: bool = False
+    price_above_ma10: bool = False
+    breakout_5d_high: bool = False
+    breakout_10d_high: bool = False
+    capital_continuity_score: float = 0.0
+    capital_continuity_label: str = "待确认"
+    related_board_names: List[str] = field(default_factory=list)
+    related_board_score: float = 0.0
+    history_source: str = ""
+    history_ready: bool = False
 
     @property
     def price_position(self) -> float:
@@ -146,3 +162,30 @@ class StockScoreResult:
     breakdown: StockScoreBreakdown
     tags: List[str]
     summary: str
+
+
+@dataclass(slots=True)
+class PolicyOpportunityStock:
+    name: str
+    symbol: str
+    reason: str
+
+
+@dataclass(slots=True)
+class PolicyOpportunityBoard:
+    board_name: str
+    theme: str
+    confidence: float
+    catalyst: str
+    thesis: str
+    keywords: List[str] = field(default_factory=list)
+    stocks: List[PolicyOpportunityStock] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class PolicyAnalysisResult:
+    input_text: str
+    sentiment_label: str
+    risk_label: str
+    summary: str
+    opportunities: List[PolicyOpportunityBoard] = field(default_factory=list)

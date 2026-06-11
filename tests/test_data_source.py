@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -9,7 +11,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from as_monitor.data_source import LiveSnapshotService, TencentFinanceDataSource
+from as_monitor.data_source import AKShareDataSource, DataSourceError, LiveSnapshotService, TencentFinanceDataSource
 
 
 class FakeTencentFinanceDataSource(TencentFinanceDataSource):
@@ -87,6 +89,144 @@ class LiveSnapshotServiceTests(unittest.TestCase):
         self.assertEqual(snapshot.name, "北方华创")
         self.assertAlmostEqual(snapshot.pct_change, 7.41, places=2)
         self.assertGreater(snapshot.main_net_inflow_amount, 0)
+
+
+class FakeAKShareModule:
+    def __init__(self) -> None:
+        self.industry_calls = 0
+        self.fail_times = 0
+
+    def stock_board_industry_cons_em(self, symbol: str):
+        self.industry_calls += 1
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise RuntimeError("remote disconnected")
+        return [
+            {"名称": "北方华创", "代码": "002371", "涨跌幅": 7.8, "换手率": 9.4, "成交额": 46_0000_0000},
+            {"名称": "中微公司", "代码": "688012", "涨跌幅": 6.4, "换手率": 8.7, "成交额": 39_0000_0000},
+        ]
+
+    def stock_board_concept_cons_em(self, symbol: str):
+        return [{"名称": "埃斯顿", "代码": "002747", "涨跌幅": 7.2, "换手率": 10.8, "成交额": 21_0000_0000}]
+
+    def stock_sector_fund_flow_rank(self, indicator: str, sector_type: str):
+        return [{"名称": "半导体", "序号": 1, "今日涨跌幅": 4.3, "今日主力净流入-净额": 12_6000_0000, "今日主力净流入-净占比": 6.9}]
+
+    def stock_zh_a_spot_em(self):
+        return [{"涨跌幅": 9.9}, {"涨跌幅": -1.2}, {"涨跌幅": 0.8}]
+
+
+class AKShareDataSourceTests(unittest.TestCase):
+    def test_constituent_cache_reuses_recent_rows(self) -> None:
+        clock = {"now": 100.0}
+        sleep_calls: list[float] = []
+        module = FakeAKShareModule()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source = AKShareDataSource(
+                ak_module=module,
+                min_interval=0.0,
+                constituent_cache_ttl=900.0,
+                persistent_cache_path=Path(tmpdir) / "akshare_constituents.json",
+                sleep_fn=sleep_calls.append,
+                clock_fn=lambda: clock["now"],
+                now_fn=lambda: datetime(2026, 6, 9, 15, 30, 0),
+            )
+
+            first = source.fetch_board_constituents("半导体", "industry")
+            second = source.fetch_board_constituents("半导体", "industry")
+
+        self.assertEqual(len(first), 2)
+        self.assertEqual(second[0]["名称"], "北方华创")
+        self.assertEqual(module.industry_calls, 1)
+        self.assertFalse(sleep_calls)
+
+    def test_constituent_request_retries_after_disconnect(self) -> None:
+        module = FakeAKShareModule()
+        module.fail_times = 2
+        sleep_calls: list[float] = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source = AKShareDataSource(
+                ak_module=module,
+                min_interval=0.0,
+                max_retries=3,
+                constituent_cache_ttl=0.0,
+                persistent_cache_path=Path(tmpdir) / "akshare_constituents.json",
+                sleep_fn=sleep_calls.append,
+                clock_fn=lambda: 100.0,
+                now_fn=lambda: datetime(2026, 6, 9, 15, 30, 0),
+            )
+
+            rows = source.fetch_board_constituents("半导体", "industry")
+
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(module.industry_calls, 3)
+        self.assertEqual(len(sleep_calls), 2)
+
+    def test_constituent_request_raises_after_exhausting_retries(self) -> None:
+        module = FakeAKShareModule()
+        module.fail_times = 3
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source = AKShareDataSource(
+                ak_module=module,
+                min_interval=0.0,
+                max_retries=2,
+                constituent_cache_ttl=0.0,
+                persistent_cache_path=Path(tmpdir) / "akshare_constituents.json",
+                sleep_fn=lambda _: None,
+                clock_fn=lambda: 100.0,
+                now_fn=lambda: datetime(2026, 6, 9, 15, 30, 0),
+            )
+
+            with self.assertRaises(DataSourceError):
+                source.fetch_board_constituents("半导体", "industry")
+
+    def test_skips_live_fetch_before_post_close_without_cache(self) -> None:
+        module = FakeAKShareModule()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source = AKShareDataSource(
+                ak_module=module,
+                min_interval=0.0,
+                constituent_cache_ttl=0.0,
+                persistent_cache_path=Path(tmpdir) / "akshare_constituents.json",
+                sleep_fn=lambda _: None,
+                clock_fn=lambda: 100.0,
+                now_fn=lambda: datetime(2026, 6, 9, 14, 30, 0),
+            )
+
+            rows = source.fetch_board_constituents("半导体", "industry")
+
+        self.assertEqual(rows, [])
+        self.assertEqual(module.industry_calls, 0)
+
+    def test_uses_persistent_cache_before_post_close(self) -> None:
+        module = FakeAKShareModule()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = Path(tmpdir) / "akshare_constituents.json"
+            source = AKShareDataSource(
+                ak_module=module,
+                min_interval=0.0,
+                constituent_cache_ttl=0.0,
+                disk_cache_ttl=86400.0,
+                persistent_cache_path=cache_path,
+                sleep_fn=lambda _: None,
+                clock_fn=lambda: 100.0,
+                now_fn=lambda: datetime(2026, 6, 9, 15, 30, 0),
+            )
+            source.fetch_board_constituents("半导体", "industry")
+
+            source_cached = AKShareDataSource(
+                ak_module=module,
+                min_interval=0.0,
+                constituent_cache_ttl=0.0,
+                disk_cache_ttl=86400.0,
+                persistent_cache_path=cache_path,
+                sleep_fn=lambda _: None,
+                clock_fn=lambda: 200.0,
+                now_fn=lambda: datetime(2026, 6, 10, 10, 0, 0),
+            )
+            rows = source_cached.fetch_board_constituents("半导体", "industry")
+
+        self.assertEqual(rows[0]["名称"], "北方华创")
 
 
 if __name__ == "__main__":

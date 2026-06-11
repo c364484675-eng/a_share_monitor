@@ -114,3 +114,23 @@ http://127.0.0.1:8765
 - AI 负责摘要、归因、晨会口径输出
 
 `ai.py` 里已经预留了生成提示词和调用兼容 OpenAI 风格接口的示例代码，等你有 API Key 时再接即可。
+## DeepSeek 接入
+
+当前版本已经支持通过 OpenAI 兼容方式接入 DeepSeek，并把 AI 研判优先用于：
+
+- 个股分析
+- 政策 / 舆情机会分析
+
+启动前先设置环境变量：
+
+```powershell
+$env:DEEPSEEK_API_KEY="your_api_key"
+$env:DEEPSEEK_BASE_URL="https://api.deepseek.com"
+$env:DEEPSEEK_MODEL="deepseek-v4-flash"
+```
+
+然后再启动 dashboard：
+
+```powershell
+C:\Users\EDY\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe run_dashboard.py --sector-type industry --top 8
+```
