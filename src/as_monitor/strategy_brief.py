@@ -136,11 +136,25 @@ def build_battle_zones(boards: list[dict[str, Any]]) -> list[dict[str, Any]]:
         intraday = board.get("intraday", {})
         score = float(board.get("score", {}).get("total_score") or 0.0)
         stage = intraday.get("stage", "")
+        metrics = board.get("metrics", {})
+        board_change = float(metrics.get("board_change_pct") or 0.0)
+        limit_up = int(metrics.get("limit_up_count") or 0)
+        high_fade = float(metrics.get("intraday_high_fade_ratio") or 0.0)
+        # “前期涨幅很大/位置偏高”提示：板块当日涨幅很大、或涨幅偏大且涨停密集，
+        # 或冲高回落明显 -> 说明已经拉升较多，追高风险大。(板块层无多日K线，用当日过热信号近似)
+        overheated = (
+            board_change >= 5.0
+            or (board_change >= 3.5 and limit_up >= 3)
+            or (board_change >= 4.0 and high_fade >= 0.15)
+        )
         item = {
             "name": board.get("name", ""),
             "stage": stage or "仅观察",
             "score": round(score, 1),
             "summary": intraday.get("reason") or board.get("score", {}).get("summary", ""),
+            "board_change_pct": round(board_change, 2),
+            "limit_up_count": limit_up,
+            "overheated": overheated,
         }
         if stage == "强势确认" and score >= 75:
             core.append(item)
@@ -159,6 +173,83 @@ def build_battle_zones(boards: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+def _stock_strength(item: dict[str, Any]) -> float:
+    """个股强度评分(0-100)：涨幅 + 多板块叠加加分 - 追高扣分。"""
+    pct = float(item.get("pct_change") or 0.0)
+    board_count = int(item.get("board_count") or 0)
+    score = 0.0
+    score += _clamp_local(max(pct, 0.0) / 10.0 * 52.0, 0.0, 52.0)  # 涨幅最高 52
+    score += min(board_count, 3) * 12.0                            # 叠加最高 36
+    if item.get("caution"):
+        score -= 12.0
+    if item.get("active") is False:
+        score -= 6.0  # 已留存但本批未再活跃，强度略降
+    return round(max(0.0, min(100.0, score)), 1)
+
+
+def _clamp_local(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+def build_stock_battle_zones(
+    open_pool: list[dict[str, Any]],
+    reduce_pool: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """个股作战分区：把今日开仓池(+减仓池)的个股按强度/位置分到四个区。
+
+    每只票带所属板块标签(boards)和强度分(strength)。下游按区固定展示 6 条、超过可滑动。
+    """
+    core: list[dict[str, Any]] = []
+    attack: list[dict[str, Any]] = []
+    observe: list[dict[str, Any]] = []
+    avoid: list[dict[str, Any]] = []
+
+    def _norm(item: dict[str, Any]) -> dict[str, Any]:
+        boards = item.get("boards") or ([item["board_name"]] if item.get("board_name") else [])
+        return {
+            "name": item.get("name", ""),
+            "symbol": item.get("symbol", ""),
+            "pct_change": round(float(item.get("pct_change") or 0.0), 2),
+            "boards": boards,
+            "board_count": int(item.get("board_count") or len(boards) or 0),
+            "caution": bool(item.get("caution")),
+            "hint": item.get("hint", ""),
+            "strength": _stock_strength(item),
+        }
+
+    for item in open_pool:
+        z = _norm(item)
+        if z["caution"]:
+            avoid.append(z)                                   # 追高谨慎 -> 减频回避
+        elif z["board_count"] >= 2 or z["strength"] >= 70:
+            core.append(z)                                    # 多主线共振/高强度 -> 核心
+        elif item.get("active") is False:
+            observe.append(z)                                 # 已留存、本批未活跃 -> 观察潜伏
+        else:
+            attack.append(z)                                  # 其余活跃候选 -> 进攻试错
+
+    for item in reduce_pool:
+        avoid.append(_norm(item))
+
+    def _ranked(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for it in sorted(items, key=lambda x: x["strength"], reverse=True):
+            key = it.get("symbol") or it.get("name")
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(it)
+        return out
+
+    return [
+        {"zone": "核心加仓区", "accent": "green", "stocks": _ranked(core), "tip": "多主线共振、强度高，适合核心仓位优先关注。"},
+        {"zone": "进攻试错区", "accent": "red", "stocks": _ranked(attack), "tip": "活跃候选，适合轻仓低吸试错。"},
+        {"zone": "观察潜伏区", "accent": "blue", "stocks": _ranked(observe), "tip": "曾入池、当前未再活跃，先观察是否回流。"},
+        {"zone": "减频回避区", "accent": "amber", "stocks": _ranked(avoid), "tip": "追高谨慎或冲高分歧，优先降频回避。"},
+    ]
+
+
 def build_trade_pools(boards: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     open_pool: list[dict[str, Any]] = []
     reduce_pool: list[dict[str, Any]] = []
@@ -166,7 +257,9 @@ def build_trade_pools(boards: list[dict[str, Any]]) -> dict[str, list[dict[str, 
     for board in boards:
         intraday = board.get("intraday", {})
         stage = intraday.get("stage", "")
-        for stock in intraday.get("preferred_stocks", [])[:3]:
+        # 取较多候选(含追加在领涨梯队之后的“低位补涨”票)，最终再按“可买优先”
+        # 排序并全局截断，避免补涨候选被 [:3] 截掉。
+        for stock in intraday.get("preferred_stocks", [])[:10]:
             # 涨停/接近涨停或涨幅过大 -> 追高需谨慎，但保留在开仓池并标注 caution，
             # 而不是直接剔除(否则强势板块只有领涨股可见时，开仓池会被清空)。
             caution = bool(stock.get("avoid_chasing")) or bool(stock.get("is_limit_up"))
@@ -183,22 +276,46 @@ def build_trade_pools(boards: list[dict[str, Any]]) -> dict[str, list[dict[str, 
             if stage == "冲高分歧":
                 reduce_pool.append(item)
 
-    def _dedupe(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        seen: set[str] = set()
-        result: list[dict[str, Any]] = []
+    def _aggregate(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # 按个股聚合：同一只票出现在多个板块/概念时合并，记下全部板块，
+        # 叠加数(board_count)越多说明多主线共振，是更强的候选信号。
+        merged: dict[str, dict[str, Any]] = {}
         for item in items:
             symbol = item.get("symbol", "")
-            if not symbol or symbol in seen:
+            if not symbol:
                 continue
-            seen.add(symbol)
-            result.append(item)
-        return result
+            board_name = item.get("board_name", "")
+            current = merged.get(symbol)
+            if current is None:
+                boards_list = [board_name] if board_name else []
+                merged[symbol] = {
+                    **item,
+                    "boards": boards_list,
+                    "board_count": len(boards_list),
+                    # 取涨幅更低的一条作为代表(更偏“可买/补涨”视角)，叠加再单独加分。
+                }
+                continue
+            if board_name and board_name not in current["boards"]:
+                current["boards"].append(board_name)
+                current["board_count"] = len(current["boards"])
+            # 多板块时主板块名展示成叠加标签，保留较低涨幅与较温和(非追高)的代表口径。
+            if not item.get("caution") and current.get("caution"):
+                current["caution"] = False
+                current["pct_change"] = item["pct_change"]
+                current["hint"] = item.get("hint") or current.get("hint", "")
+        return list(merged.values())
 
-    # 非追高(可直接关注)的排前面，再按涨幅从高到低
-    open_sorted = sorted(_dedupe(open_pool), key=lambda item: (item.get("caution", False), -item["pct_change"]))
-    reduce_sorted = sorted(_dedupe(reduce_pool), key=lambda item: item["pct_change"], reverse=True)
+    # 排序：可买(非追高)优先 -> 多板块叠加优先 -> 涨幅从高到低
+    open_sorted = sorted(
+        _aggregate(open_pool),
+        key=lambda item: (item.get("caution", False), -item.get("board_count", 0), -item["pct_change"]),
+    )
+    reduce_sorted = sorted(
+        _aggregate(reduce_pool),
+        key=lambda item: (-item.get("board_count", 0), -item["pct_change"]),
+    )
 
     return {
-        "open_pool": open_sorted[:6],
-        "reduce_pool": reduce_sorted[:6],
+        "open_pool": open_sorted[:12],
+        "reduce_pool": reduce_sorted[:8],
     }

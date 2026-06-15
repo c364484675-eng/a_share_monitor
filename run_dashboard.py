@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -25,6 +26,12 @@ def parse_args() -> argparse.Namespace:
         help="Default board universe shown in the dashboard.",
     )
     parser.add_argument("--top", type=int, default=8, help="Default number of boards shown.")
+    parser.add_argument(
+        "--password",
+        default="",
+        help="Access password (Basic Auth). REQUIRED when exposing to LAN/internet. "
+        "Falls back to env DASHBOARD_PASSWORD.",
+    )
     return parser.parse_args()
 
 
@@ -34,13 +41,20 @@ def main() -> int:
         review_collector=PostCloseReviewCollector(),
         intraday_collector=IntradayHotNewsCollector(),
     )
+    auth_password = args.password or os.getenv("DASHBOARD_PASSWORD", "")
     server = DashboardHTTPServer(
         (args.host, args.port),
         service=service,
         default_sector_type=args.sector_type,
         default_top_n=args.top,
+        auth_password=auth_password,
     )
     print(f"Dashboard running at http://{args.host}:{args.port}")
+    if args.host == "0.0.0.0":
+        if auth_password:
+            print("[LAN/Public] 已开启访问密码保护 (Basic Auth)。")
+        else:
+            print("[WARNING] 绑定到 0.0.0.0 但未设密码! 局域网/公网任何人都能访问。建议加 --password。")
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()

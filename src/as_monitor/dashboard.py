@@ -1,11 +1,13 @@
 ﻿from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import threading
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -16,13 +18,21 @@ from .ai import (
     build_board_manager_prompt,
     build_intraday_manager_prompt,
     build_policy_manager_prompt,
+    build_multiday_judgment_prompt,
+    build_postclose_summary_prompt,
     build_review_manager_prompt,
+    build_scheduled_judgment_prompt,
     build_stock_manager_prompt,
+    build_watch_stock_prompt,
+    load_ai_config,
+    save_ai_config,
 )
 from .data_source import (
     BaiduFinanceDataSource,
+    BaoStockDataSource,
     DataSourceError,
     LiveSnapshotService,
+    SinaFinanceDataSource,
     TencentFinanceDataSource,
 )
 from .futures_signal import build_futures_snapshot, match_board_futures
@@ -33,10 +43,22 @@ from .post_close_fetch import PostCloseReviewCollector, build_sample_review_dige
 from .review_sources import build_review_workflow, build_tdx_preview_payload, default_review_sources
 from .sample_data import demo_board_snapshots, demo_market_context, demo_stock_snapshots
 from .scoring import BoardScoringEngine, StockScoringEngine
-from .strategy_brief import build_battle_zones, build_trade_pools, build_weekly_rhythm
+from .strategy_brief import (
+    build_battle_zones,
+    build_stock_battle_zones,
+    build_trade_pools,
+    build_weekly_rhythm,
+)
 from .tracking_store import TrackingJournalStore
 
 LIVE_SOURCE_TIMEOUT = 3
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return default
 
 
 @dataclass(slots=True)
@@ -75,12 +97,63 @@ class DashboardService:
         self._session_samples: list[dict[str, Any]] = []
         self._last_session_record_ts = 0.0
         self._last_session_record_fingerprint = ""
+        # 开仓池滚动留存：把当天推荐过的开仓候选保留下来(按 symbol 去重，最多 12 只=两列各 6)，
+        # 这样刷新后之前推荐的票仍在列表里，而不是只剩当前一批。
+        self._open_pool_history: dict[str, dict[str, Any]] = {}
+        self._open_pool_day = ""
         # Lazily-built, reused constituent source for related-board enrichment.
         # Built at most once (AKShare import is slow); failures leave it disabled.
         self._constituent_source: Any | None = None
         self._constituent_source_ready = False
+        # 复用的新浪细分概念源(自带 class 表 + 成分股缓存)，跨请求保持热缓存。
+        self._sina_source: Any | None = None
+        # 板块名列表缓存(供自选浮窗选择)，按 sector 缓存 300s。
+        self._board_names_cache: dict[str, tuple[float, list[str]]] = {}
         # Cached futures snapshot (期货->板块催化), refreshed at most every ~90s.
         self._futures_cache: tuple[float, dict[str, Any]] | None = None
+        # 每日三次定时 AI 研判:开关(持久化于 ai_config) + 结果(持久化于 ai_judgments.json,
+        # 保证每个时段每天只跑一次,严格控制 token)。
+        self.ai_judgment_enabled = bool(load_ai_config().get("judgment_enabled", False))
+        self._judgment_path = TrackingJournalStore().path.parent / "ai_judgments.json"
+        self._ai_judgments: dict[str, dict[str, Any]] = self._load_judgments()
+        # 多日个股 AI 综合研判:异步任务(数据采集+AI 耗时可达 1-2 分钟，同步会 failed to fetch)。
+        # 结果持久化到磁盘:断链/刷新/重启都保留,不重复跑 AI;个股集变化时才重判。
+        self._multiday_job: dict[str, Any] = {"status": "idle", "result": None, "ts": 0.0}
+        self._multiday_job_lock = threading.Lock()
+        self._multiday_judgment_path = TrackingJournalStore().path.parent / "multiday_judgment.json"
+        # 自选股(F)：服务端持久化清单 + 加减仓研判(异步)。研判随每日 4 次定时一起跑。
+        self._watch_stocks_path = TrackingJournalStore().path.parent / "watch_stocks.json"
+        self._watch_stocks: list[str] = self._load_watch_stocks()
+        self._watch_judgment_path = TrackingJournalStore().path.parent / "watch_stock_judgment.json"
+        self._watch_job: dict[str, Any] = {"status": "idle", "result": None, "ts": 0.0}
+        self._watch_job_lock = threading.Lock()
+        self._watch_quotes_cache: tuple[float, str, list[dict[str, Any]]] | None = None
+        # 自选股报价提速：复用一个腾讯源 + 永久缓存"查询词->代码/名字"解析(搜索只做一次)。
+        self._quote_source: Any | None = None
+        self._watch_symbol_map: dict[str, dict[str, str]] = {}
+        # 自选股研判提速：按 symbol 缓存季报+多周期(变化慢)，TTL 内复用，避免每次都重打 baostock。
+        self._watch_enrich_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        # 定时研判改为后台异步执行，避免阻塞看板请求(打开网页变慢)。
+        self._scheduled_lock = threading.Lock()
+        self._scheduled_running = False
+
+    def _load_multiday_judgment(self) -> dict[str, Any] | None:
+        try:
+            if self._multiday_judgment_path.exists():
+                data = json.loads(self._multiday_judgment_path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else None
+        except Exception:
+            pass
+        return None
+
+    def _save_multiday_judgment(self, result: dict[str, Any]) -> None:
+        try:
+            self._multiday_judgment_path.parent.mkdir(parents=True, exist_ok=True)
+            self._multiday_judgment_path.write_text(
+                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
 
     def set_ai_mode(
         self,
@@ -99,6 +172,169 @@ class DashboardService:
 
         self.ai_enabled = enabled and self.ai_client.is_configured()
         return self._build_ai_meta()
+
+    # 每日定时研判的时段(命中且当日未跑过才调用 AI，严格按窗口数 ≤5 次/天，均结合大盘走势)
+    JUDGMENT_WINDOWS = [
+        ("open", "开盘资金异动", "09:35"),
+        ("morning", "早盘研判", "10:00"),
+        ("midday", "午盘研判", "11:25"),
+        ("afternoon", "午后研判", "14:40"),
+        ("postclose", "盘后总结", "15:10"),
+    ]
+
+    def set_ai_judgment(self, enabled: bool) -> dict[str, Any]:
+        """打开/关闭"每日三次 AI 研判"开关(持久化)。"""
+        self.ai_judgment_enabled = bool(enabled)
+        save_ai_config({"judgment_enabled": self.ai_judgment_enabled})
+        return self._build_scheduled_ai_view(datetime.now().strftime("%Y-%m-%d"))
+
+    def _load_judgments(self) -> dict[str, dict[str, Any]]:
+        try:
+            if self._judgment_path.exists():
+                data = json.loads(self._judgment_path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            pass
+        return {}
+
+    def _save_judgments(self) -> None:
+        try:
+            self._judgment_path.parent.mkdir(parents=True, exist_ok=True)
+            # 只保留最近 5 天，避免无限增长
+            recent = dict(sorted(self._ai_judgments.items(), reverse=True)[:5])
+            self._ai_judgments = recent
+            self._judgment_path.write_text(json.dumps(recent, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _maybe_run_scheduled_judgment(
+        self,
+        generated_at: str,
+        boards: list[dict[str, Any]],
+        open_pool: list[dict[str, Any]],
+        market: MarketContext,
+        is_live: bool = True,
+    ) -> dict[str, Any]:
+        date = generated_at[:10]
+        # 数据是样例兜底(实时源失败)时绝不研判：否则会把样例板块(如"半导体")当真实信息喂给 AI。
+        if self.ai_judgment_enabled and self.ai_client.is_configured() and is_live:
+            today = self._ai_judgments.setdefault(date, {})
+            now_hm = datetime.now().strftime("%H:%M")
+            # 仅做"是否有到点且未跑的窗口"这种**廉价判断**，真正的 AI 调用丢到后台线程，
+            # 避免把打开/刷新网页的请求卡在几十秒的 AI 上。
+            due_pending = any(
+                (now_hm >= target and key not in today) for key, _label, target in self.JUDGMENT_WINDOWS
+            )
+            if due_pending:
+                with self._scheduled_lock:
+                    start = not self._scheduled_running
+                    if start:
+                        self._scheduled_running = True
+                if start:
+                    threading.Thread(
+                        target=self._run_scheduled_window_async,
+                        args=(date, generated_at, boards, open_pool, market),
+                        daemon=True,
+                    ).start()
+        return self._build_scheduled_ai_view(date)
+
+    def _run_scheduled_window_async(
+        self,
+        date: str,
+        generated_at: str,
+        boards: list[dict[str, Any]],
+        open_pool: list[dict[str, Any]],
+        market: MarketContext,
+    ) -> None:
+        """后台补跑"最早一个到点且未跑"的定时研判窗口(一次只跑1个)，算完保存。"""
+        try:
+            today = self._ai_judgments.setdefault(date, {})
+            now_hm = datetime.now().strftime("%H:%M")
+            last_rec: dict[str, Any] | None = None
+            target_window = None
+            for key, label, target in self.JUDGMENT_WINDOWS:
+                if key in today:
+                    last_rec = today[key]
+                    continue
+                if now_hm >= target:
+                    target_window = (key, label, target)
+                    break
+            if target_window is None:
+                return
+            key, label, target = target_window
+            previous = (
+                {"label": last_rec.get("label"), "text": last_rec.get("text")} if last_rec else None
+            )
+            try:
+                self._collect_hot_news_items()
+            except Exception:
+                pass
+            day_news = (
+                self.intraday_collector.day_titles(80)
+                if self.intraday_collector is not None and hasattr(self.intraday_collector, "day_titles")
+                else []
+            )
+            try:
+                if key == "postclose":
+                    session_digest = (self._build_session_digest() or {}).get("summary", "")
+                    prompt = build_postclose_summary_prompt(
+                        boards, open_pool, market,
+                        news_titles=day_news, session_digest=session_digest, previous=previous,
+                    )
+                else:
+                    prompt = build_scheduled_judgment_prompt(
+                        label, boards, open_pool, market, previous=previous, news_titles=day_news,
+                    )
+                text = self.ai_client.summarize(prompt)
+            except Exception as exc:
+                text = f"研判生成失败:{exc}"
+            today[key] = {"label": label, "time": target, "judged_at": generated_at, "text": text}
+            self._save_judgments()
+            # 自选股加减仓研判随定时窗口一起跑(同样后台)。
+            if self._watch_stocks:
+                with self._watch_job_lock:
+                    already = self._watch_job.get("status") == "running"
+                    if not already:
+                        self._watch_job = {"status": "running", "result": None, "ts": time.monotonic()}
+                if not already:
+                    threading.Thread(target=self._run_watch_stock_judgment, daemon=True).start()
+        finally:
+            with self._scheduled_lock:
+                self._scheduled_running = False
+
+    def reset_today_judgments(self) -> dict[str, Any]:
+        """清空今日定时研判记录，使其在后续刷新时用真实数据按窗口依次重跑。
+
+        用于处理"某次研判当时取到的是样例/异常数据"的情况：清掉后，已过点的窗口会在
+        随后的看板刷新里(每次最多补 1 个)重新用实时数据生成。
+        """
+        date = datetime.now().strftime("%Y-%m-%d")
+        if date in self._ai_judgments:
+            self._ai_judgments.pop(date, None)
+            self._save_judgments()
+        return self._build_scheduled_ai_view(date)
+
+    def _build_scheduled_ai_view(self, date: str) -> dict[str, Any]:
+        today = self._ai_judgments.get(date, {})
+        windows = []
+        for key, label, target in self.JUDGMENT_WINDOWS:
+            rec = today.get(key) or {}
+            windows.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "time": target,
+                    "done": bool(rec),
+                    "text": rec.get("text", ""),
+                    "judged_at": rec.get("judged_at", ""),
+                }
+            )
+        return {
+            "enabled": self.ai_judgment_enabled,
+            "configured": self.ai_client.is_configured(),
+            "date": date,
+            "windows": windows,
+        }
 
     def get_dashboard_data(
         self,
@@ -156,7 +392,17 @@ class DashboardService:
             intraday_boards=intraday_boards,
         )
         trade_pools = build_trade_pools(intraday_boards)
-        battle_zones = build_battle_zones(intraday_boards)
+        trade_pools["open_pool"] = self._merge_open_pool_history(
+            generated_at, trade_pools.get("open_pool", [])
+        )
+        # 个股作战分区：把开仓池/减仓池的个股按强度与位置分到四个区。
+        battle_zones = build_stock_battle_zones(
+            trade_pools.get("open_pool", []), trade_pools.get("reduce_pool", [])
+        )
+        is_live_data = "sample" not in (source_label or "").lower()
+        scheduled_ai = self._maybe_run_scheduled_judgment(
+            generated_at, boards, trade_pools.get("open_pool", []), market, is_live=is_live_data
+        )
         strong_boards_digest = self._build_strong_boards_digest(boards)
         intraday_hot_news = (
             self.intraday_collector.collect(fallback_sample=True)
@@ -186,15 +432,19 @@ class DashboardService:
                 "latest_alerts": len(self.alert_history[:5]),
             },
             "boards": boards,
-            "intraday_boards": intraday_boards[:6],
+            "intraday_boards": intraday_boards[: max(1, top_n)],
             "strong_boards_digest": strong_boards_digest,
             "weekly_rhythm": weekly_rhythm,
             "battle_zones": battle_zones,
             "trade_pools": trade_pools,
             "futures": futures_snapshot,
+            "scheduled_ai": scheduled_ai,
             "alerts": [asdict(alert) for alert in self.alert_history[:12]],
             "new_alerts": new_alerts,
             "intraday_hot_news": intraday_hot_news,
+            "watch_stocks": list(self._watch_stocks),
+            "watch_stock_judgment": self._saved_watch_judgment_view(),
+            "watch_stock_quotes": self._get_watch_quotes(),
         }
 
     def get_single_board_data(
@@ -265,6 +515,30 @@ class DashboardService:
         )
         return payload
 
+    def _collect_hot_news_items(self) -> list[dict[str, Any]]:
+        """取实时热点(新浪7×24等)并转成盘后 digest 线索格式。失败返回空。"""
+        if self.intraday_collector is None:
+            return []
+        try:
+            hot = self.intraday_collector.collect(fallback_sample=False)
+        except Exception:
+            return []
+        items: list[dict[str, Any]] = []
+        for entry in hot.get("items", [])[:8]:
+            if entry.get("is_sample") or not entry.get("title"):
+                continue
+            items.append(
+                {
+                    "source_name": entry.get("source_name", "实时快讯"),
+                    "category": "实时热点",
+                    "title": entry.get("title", ""),
+                    "url": entry.get("url", ""),
+                    "snippet": entry.get("freshness_label", "") or "实时热点线索",
+                    "matched_keywords": list(entry.get("keywords", []))[:3],
+                }
+            )
+        return items
+
     def get_review_sources(self) -> dict[str, Any]:
         sources = default_review_sources()
         auto_digest = (
@@ -272,9 +546,18 @@ class DashboardService:
             if self.review_collector is not None
             else build_sample_review_digest(sources)
         )
+        # 补充高频热点(新浪7×24 等实时快讯)并入盘后线索,让综合研判反映当下市场题材,
+        # 不再只有更新缓慢的官方政策源。
+        hot_items = self._collect_hot_news_items()
+        if hot_items:
+            auto_digest = {
+                **auto_digest,
+                "items": hot_items + list(auto_digest.get("items", [])),
+                "hot_news_count": len(hot_items),
+            }
         digest_titles = "\n".join(
             f"{item['source_name']} {item['title']}"
-            for item in auto_digest.get("items", [])[:12]
+            for item in auto_digest.get("items", [])[:16]
             if item.get("title")
         )
         auto_policy = self.policy_analyzer.analyze(digest_titles) if digest_titles else None
@@ -337,18 +620,24 @@ class DashboardService:
     ) -> tuple[list[BoardSnapshot], MarketContext, str]:
         live_sector_type = "行业板块" if sector_type == "industry" else "概念板块"
         try:
-            service = LiveSnapshotService(
-                TencentFinanceDataSource(
-                    timeout=LIVE_SOURCE_TIMEOUT,
-                    constituent_source=self._get_constituent_source(),
-                    auto_constituents_from_history=False,
+            # 各取所长：行业走腾讯(申万更细 + 主力净流入 + 百度成分股)；概念走新浪(175 细分概念)。
+            if sector_type == "concept":
+                service = LiveSnapshotService(self._get_sina_source())
+                source_label = "Sina Finance 细分概念"
+            else:
+                service = LiveSnapshotService(
+                    TencentFinanceDataSource(
+                        timeout=LIVE_SOURCE_TIMEOUT,
+                        constituent_source=self._get_constituent_source(),
+                        auto_constituents_from_history=False,
+                    )
                 )
-            )
+                source_label = "Tencent Finance live data"
             snapshots, market = service.fetch_top_board_snapshots(
                 sector_type=live_sector_type,
                 top_n=max(1, min(top_n, 20)),
             )
-            return snapshots, market, "Tencent Finance live data"
+            return snapshots, market, source_label
         except DataSourceError as exc:
             if not fallback_sample:
                 raise
@@ -364,7 +653,8 @@ class DashboardService:
         fallback_sample: bool,
     ) -> tuple[BoardSnapshot, MarketContext, str, str]:
         normalized_sector = sector_type if sector_type in {"industry", "concept"} else None
-        live_service = LiveSnapshotService(
+        sina_service = LiveSnapshotService(self._get_sina_source())
+        tencent_service = LiveSnapshotService(
             TencentFinanceDataSource(
                 timeout=LIVE_SOURCE_TIMEOUT,
                 constituent_source=self._get_constituent_source(),
@@ -376,13 +666,21 @@ class DashboardService:
                 live_queries.append(candidate)
 
         for candidate in live_queries:
-            live_sector_type = "行业板块" if candidate == "industry" else "概念板块"
+            # 概念走新浪(细分)、行业走腾讯(申万+百度成分)。
+            if candidate == "concept":
+                live_service = sina_service
+                live_sector_type = "概念板块"
+                label = "Sina Finance 细分概念"
+            else:
+                live_service = tencent_service
+                live_sector_type = "行业板块"
+                label = "Tencent Finance live data"
             try:
                 snapshot, market = live_service.fetch_named_board_snapshot(
                     board_name=board_name,
                     sector_type=live_sector_type,
                 )
-                return snapshot, market, "Tencent Finance live data", candidate
+                return snapshot, market, label, candidate
             except DataSourceError:
                 continue
 
@@ -449,6 +747,40 @@ class DashboardService:
                 self._constituent_source = None
         return self._constituent_source
 
+    def get_board_names(self, sector_type: str = "industry") -> dict[str, Any]:
+        """返回某档(行业=腾讯申万 / 概念=新浪)的全部板块名，按名字排序，供前端浮窗选择。带缓存。"""
+        sector = "concept" if sector_type == "concept" else "industry"
+        now = time.monotonic()
+        cached = self._board_names_cache.get(sector)
+        if cached is not None and (now - cached[0]) <= 300:
+            return {"sector_type": sector, "names": cached[1]}
+        names: list[str] = []
+        try:
+            if sector == "concept":
+                src = self._get_sina_source()
+                items = src.fetch_board_flow_rank(sector_type="概念板块", count=300)
+            else:
+                src = TencentFinanceDataSource(timeout=LIVE_SOURCE_TIMEOUT, auto_constituents_from_history=False)
+                items = src.fetch_board_flow_rank(sector_type="行业板块", count=300)
+            names = sorted({str(it.name).strip() for it in items if getattr(it, "name", "").strip()})
+        except Exception:
+            names = []
+        if names:
+            self._board_names_cache[sector] = (now, names)
+        elif cached is not None:
+            names = cached[1]
+        return {"sector_type": sector, "names": names}
+
+    def _get_sina_source(self) -> Any:
+        """Build the Sina concept-board source once and reuse it.
+
+        新浪 class 表(175 个细分概念)与各板块成分股都带 TTL 缓存，复用同一实例可
+        让缓存跨 20s 刷新存活，避免每次都重拉整张 class 表。
+        """
+        if self._sina_source is None:
+            self._sina_source = SinaFinanceDataSource(timeout=LIVE_SOURCE_TIMEOUT)
+        return self._sina_source
+
     def fetch_stock_snapshot(
         self,
         query: str,
@@ -509,6 +841,7 @@ class DashboardService:
                 "limit_up_count": snapshot.limit_up_count,
                 "current_rank": snapshot.current_rank,
                 "previous_rank": snapshot.previous_rank,
+                "intraday_high_fade_ratio": getattr(snapshot, "intraday_high_fade_ratio", 0.0),
                 "metrics_are_proxies": snapshot.metrics_are_proxies,
                 "data_source": snapshot.data_source,
             },
@@ -657,6 +990,43 @@ class DashboardService:
             return worthy[:3]
         return leaders[:1]
 
+    def _select_catchup_candidates(
+        self,
+        snapshot: BoardSnapshot,
+        exclude: set[str],
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        """从板块成分股里挑“低位补涨”候选。
+
+        条件:当日温和上涨(0.5%~6%)、未涨停/未接近涨停、未被领涨梯队选中。
+        优先成交额(资金参与度)更高的——既在板块走强中有人买,又还没兑现,
+        属于可买的低位补涨标的。仅当板块有完整成分股(非领涨股代理)时才有效。
+        """
+        candidates = [
+            leader
+            for leader in snapshot.leading_stocks
+            if not leader.is_limit_up
+            and not leader.is_near_limit_up
+            and 0.5 <= leader.pct_change < 6.0
+            and str(leader.symbol or leader.name) not in exclude
+        ]
+        candidates.sort(key=lambda leader: (leader.turnover_amount, leader.pct_change), reverse=True)
+        results: list[dict[str, Any]] = []
+        for leader in candidates[:limit]:
+            results.append(
+                {
+                    **asdict(leader),
+                    "style": "低位补涨",
+                    "bucket": "catchup",
+                    "role": "低位补涨",
+                    "tags": ["低位补涨"],
+                    "reason": "板块走强但该股涨幅温和、尚未兑现，属于潜在的低位补涨候选。",
+                    "intraday_hint": "板块强势下的低位补涨候选，回踩缩量或再放量时可重点观察。",
+                    "avoid_chasing": False,
+                }
+            )
+        return results
+
     def _build_intraday_signal(
         self,
         snapshot: BoardSnapshot,
@@ -670,7 +1040,11 @@ class DashboardService:
         advance_ratio = snapshot.advance_ratio
         rank_improvement = snapshot.rank_improvement
         is_proxy = snapshot.metrics_are_proxies
-        has_flow_support = board_change > 0 if is_proxy else inflow_amount > 0
+        # 新浪板块没有"主力净流入"数据(inflow 恒为 0)，资金强度评分缺失、净流入门槛恒为否。
+        # 这种"无资金数据"情形与腾讯代理同样需要走低门槛、并用板块涨幅作为资金支持的近似。
+        flow_unavailable = inflow_amount == 0
+        lenient = is_proxy or flow_unavailable
+        has_flow_support = board_change > 0 if lenient else inflow_amount > 0
         leading_styles = [item.get("style", "") for item in leaders]
         has_strong_leader = any(style == "强势确认" for style in leading_styles)
 
@@ -679,10 +1053,9 @@ class DashboardService:
         reason = "板块强度还不够，先放进监控列表持续观察。"
         rank = 1
 
-        # 腾讯热度代理数据的板块评分整体偏低(普遍卡在 60 上下)，沿用实时盘口的高门槛
-        # 会让代理模式永远进不了"潜在启动/强势确认"，今日开仓池因此一直为空。这里按是否
-        # 代理数据分别设阈值。
-        if is_proxy:
+        # 腾讯热度代理/新浪无资金数据的板块评分整体偏低，沿用实时盘口的高门槛会让它们
+        # 永远进不了"潜在启动/强势确认"，今日开仓池因此为空。这里按是否缺资金数据分别设阈值。
+        if lenient:
             strong_score, strong_chg, strong_adv = 66.0, 2.5, 0.52
             potential_score, potential_chg, potential_adv = 50.0, 1.2, 0.42
             potential_alt_score, potential_alt_chg = 54.0, 1.5
@@ -734,6 +1107,13 @@ class DashboardService:
                 item_copy["intraday_hint"] = "暂时以观察为主，等板块更明确后再动作。"
             item_copy["avoid_chasing"] = leader_change >= 7.5
             preferred_stocks.append(item_copy)
+
+        # 板块走强但领涨股多已涨停时，从成分股里补充“低位补涨”候选（温和上涨、未涨停、
+        # 有量），让开仓池有真正可买的标的，而不是只剩涨停龙头。
+        if stage in {"强势确认", "潜在启动"}:
+            chosen = {str(item.get("symbol") or item.get("name")) for item in preferred_stocks}
+            for candidate in self._select_catchup_candidates(snapshot, chosen, limit=3):
+                preferred_stocks.append(candidate)
 
         mainline = self._build_intraday_mainline(snapshot, result, leaders, has_flow_support, rank)
         intraday = {
@@ -958,6 +1338,28 @@ class DashboardService:
                     "names": list(snapshot.related_board_names),
                     "score": snapshot.related_board_score,
                 },
+                "fundamental": {
+                    "ready": snapshot.fundamental_ready,
+                    "label": snapshot.fundamental_label,
+                    "net_profit_yoy": snapshot.net_profit_yoy,
+                    "revenue_yoy": snapshot.revenue_yoy,
+                    "roe": snapshot.roe,
+                    "report_period": snapshot.report_period,
+                },
+                "technical": {
+                    "ready": snapshot.tech_ready,
+                    "kdj_k": snapshot.kdj_k,
+                    "kdj_d": snapshot.kdj_d,
+                    "kdj_j": snapshot.kdj_j,
+                    "kdj_golden_cross": snapshot.kdj_golden_cross,
+                    "macd_dif": snapshot.macd_dif,
+                    "macd_dea": snapshot.macd_dea,
+                    "macd_golden_cross": snapshot.macd_golden_cross,
+                    "macd_above_zero": snapshot.macd_above_zero,
+                    "low_position_volume": snapshot.low_position_volume,
+                    "trend_reversal": snapshot.trend_reversal,
+                    "signals": list(snapshot.tech_signals),
+                },
             },
             "score": {
                 "total_score": result.total_score,
@@ -969,7 +1371,40 @@ class DashboardService:
             "base_view": self._build_stock_base_view(snapshot, result),
         }
 
+    def _dynamic_theme_stocks(self, board_name: str, limit: int = 3) -> list[dict[str, Any]]:
+        """取该政策主题板块当前的真实强势成分股(当日温和上涨、未涨停优先)。
+
+        走 Baidu 成分股源;拿不到(限流/无该概念)返回空,由调用方回退到默认代表股。
+        """
+        source = self._get_constituent_source()
+        if source is None or not hasattr(source, "fetch_board_constituents"):
+            return []
+        try:
+            rows = source.fetch_board_constituents(board_name, "concept")
+        except Exception:
+            return []
+        movers = [r for r in rows if 1.0 <= _safe_float(r.get("涨跌幅")) < 9.8]
+        movers.sort(key=lambda r: _safe_float(r.get("涨跌幅")), reverse=True)
+        out: list[dict[str, Any]] = []
+        for row in movers[:limit]:
+            pct = _safe_float(row.get("涨跌幅"))
+            out.append(
+                {
+                    "name": str(row.get("名称", "")).strip(),
+                    "symbol": str(row.get("代码", "")).strip(),
+                    "reason": f"当日强势成分股 {pct:+.1f}%",
+                }
+            )
+        return out
+
     def _serialize_policy_opportunity(self, item: Any) -> dict[str, Any]:
+        dynamic_stocks = self._dynamic_theme_stocks(item.board_name)
+        if dynamic_stocks:
+            stocks = dynamic_stocks
+            stock_mode = "实时强势成分股"
+        else:
+            stocks = [{"name": s.name, "symbol": s.symbol, "reason": s.reason} for s in item.stocks]
+            stock_mode = "代表性标的"
         return {
             "board_name": item.board_name,
             "theme": item.theme,
@@ -978,14 +1413,8 @@ class DashboardService:
             "thesis": item.thesis,
             "keywords": list(item.keywords),
             "watch_sector_type": "concept",
-            "stocks": [
-                {
-                    "name": stock.name,
-                    "symbol": stock.symbol,
-                    "reason": stock.reason,
-                }
-                for stock in item.stocks
-            ],
+            "stock_mode": stock_mode,
+            "stocks": stocks,
         }
 
     def _build_board_base_view(
@@ -1250,89 +1679,46 @@ class DashboardService:
         intraday_boards: list[dict[str, Any]],
         review_boards: list[dict[str, Any]],
     ) -> None:
+        # 只在收盘(15:00 起)记录:每天只保留收盘时各强势板块"推荐个股"的快照(带板块标签)，
+        # 不再记录板块本身、也不记录盘中波动，让次日验证对比的是当日收盘确认的个股。
+        if datetime.now().hour < 15:
+            return
         date = generated_at[:10]
-        intraday_candidates = [
-            item
-            for item in intraday_boards[:6]
-            if float(item.get("score", {}).get("total_score", 0.0) or 0.0) >= 55
-            or int(item.get("intraday", {}).get("priority", 0) or 0) >= 2
-        ]
-        review_candidates = [
-            item for item in review_boards[:6] if float(item.get("score", {}).get("total_score", 0.0) or 0.0) >= 60
-        ]
+        review_candidates = sorted(
+            review_boards[:8],
+            key=lambda item: float(item.get("strength", {}).get("strength_score", 0.0) or 0.0),
+            reverse=True,
+        )[:6]
 
         pending: list[dict[str, Any]] = []
-
-        for board in intraday_candidates:
-            pending.append(
-                {
-                    "date": date,
-                    "created_at": generated_at,
-                    "item_type": "board",
-                    "source": "intraday_board",
-                    "stage": board.get("intraday", {}).get("stage", "盘中跟踪"),
-                    "name": board.get("name", ""),
-                    "change_pct": board.get("metrics", {}).get("board_change_pct", 0.0),
-                    "score": board.get("score", {}).get("total_score", 0.0),
-                    "opportunity_level": board.get("score", {}).get("opportunity_level", ""),
-                    "summary": board.get("score", {}).get("summary", ""),
-                    "notes": board.get("intraday", {}).get("action", ""),
-                    "tags": list(board.get("score", {}).get("tags", [])),
-                }
-            )
-            for leader in list(board.get("intraday", {}).get("preferred_stocks", []))[:2]:
-                pending.append(
-                    {
-                        "date": date,
-                        "created_at": generated_at,
-                        "item_type": "stock",
-                        "source": "intraday_candidate",
-                        "stage": "盘中候选",
-                        "name": leader.get("name", ""),
-                        "symbol": leader.get("symbol", ""),
-                        "change_pct": leader.get("pct_change", 0.0),
-                        "score": board.get("score", {}).get("total_score", 0.0),
-                        "opportunity_level": board.get("score", {}).get("opportunity_level", ""),
-                        "summary": leader.get("reason", "") or board.get("score", {}).get("summary", ""),
-                        "notes": leader.get("role", ""),
-                        "parent_board": board.get("name", ""),
-                        "tags": list(leader.get("tags", [])) or list(board.get("score", {}).get("tags", [])),
-                    }
-                )
-
+        seen: set[str] = set()
         for board in review_candidates:
-            pending.append(
-                {
-                    "date": date,
-                    "created_at": generated_at,
-                    "item_type": "board",
-                    "source": "review_board",
-                    "stage": "盘后复盘",
-                    "name": board.get("name", ""),
-                    "change_pct": board.get("metrics", {}).get("board_change_pct", 0.0),
-                    "score": board.get("score", {}).get("total_score", 0.0),
-                    "opportunity_level": board.get("score", {}).get("opportunity_level", ""),
-                    "summary": board.get("score", {}).get("summary", ""),
-                    "notes": board.get("base_view", {}).get("conclusion", ""),
-                    "tags": list(board.get("score", {}).get("tags", [])),
-                }
-            )
-            for leader in list(board.get("leaders", []))[:2]:
+            board_name = board.get("name", "")
+            leaders = list(board.get("leaders", [])) or list(board.get("intraday", {}).get("preferred_stocks", []))
+            for leader in leaders[:3]:
+                name = str(leader.get("name", "")).strip()
+                symbol = str(leader.get("symbol", "")).strip()
+                if not name:
+                    continue
+                dedupe_key = symbol or name
+                if dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
                 pending.append(
                     {
                         "date": date,
                         "created_at": generated_at,
                         "item_type": "stock",
-                        "source": "review_candidate",
-                        "stage": "盘后候选",
-                        "name": leader.get("name", ""),
-                        "symbol": leader.get("symbol", ""),
+                        "source": "close_candidate",
+                        "stage": "收盘推荐",
+                        "name": name,
+                        "symbol": symbol,
                         "change_pct": leader.get("pct_change", 0.0),
                         "score": board.get("score", {}).get("total_score", 0.0),
                         "opportunity_level": board.get("score", {}).get("opportunity_level", ""),
                         "summary": leader.get("reason", "") or board.get("score", {}).get("summary", ""),
                         "notes": leader.get("role", ""),
-                        "parent_board": board.get("name", ""),
+                        "parent_board": board_name,
                         "tags": list(leader.get("tags", [])) or list(board.get("score", {}).get("tags", [])),
                     }
                 )
@@ -1358,6 +1744,522 @@ class DashboardService:
             }
         )
 
+    def _get_history_source(self) -> Any | None:
+        if not getattr(self, "_history_source_ready", False):
+            self._history_source_ready = True
+            try:
+                self._history_source = BaoStockDataSource(min_interval=0.0, max_retries=1)
+            except Exception:
+                self._history_source = None
+        return getattr(self, "_history_source", None)
+
+    def _multiday_verdict(self, cum: float, daily: list[dict[str, Any]]) -> str:
+        if not daily:
+            return "无数据"
+        if cum >= 8:
+            return "持续走强"
+        if cum >= 0:
+            return "震荡偏强"
+        if cum <= -8:
+            return "明显走弱"
+        return "震荡回落"
+
+    def _build_multiday_tracking(self, days: int = 5, max_items: int = 6, cache_ttl: float = 600.0) -> dict[str, Any]:
+        """对追踪过的个股，用 baostock 拉最近 N 个交易日真实日涨幅，做成多日走势+验证记录。
+
+        带 ~10 分钟缓存(baostock 调用偏慢);只取评分靠前的几只以控延迟。
+        """
+        cached = getattr(self, "_multiday_cache", None)
+        if cached is not None and (time.monotonic() - cached[0]) <= cache_ttl:
+            return cached[1]
+        result = self._compute_multiday_tracking(days=days, max_items=max_items)
+        self._multiday_cache = (time.monotonic(), result)
+        return result
+
+    def _compute_multiday_tracking(self, days: int, max_items: int) -> dict[str, Any]:
+        source = self._get_history_source()
+        if source is None or not hasattr(source, "fetch_stock_history_rows"):
+            return {"available": False, "days": days, "items": []}
+        # 只取"最近一个有个股记录的交易日"的收盘推荐个股,保证刷新时稳定、不跳变;
+        # 优先 close_candidate(收盘推荐),其次该日其它个股记录。
+        recent_dates = self.journal_store.latest_dates(limit=days + 3)
+        picked_date = ""
+        day_records: list[dict[str, Any]] = []
+        for date in recent_dates:
+            recs = self.journal_store.records_for_date(date, item_type="stock")
+            if recs:
+                picked_date = date
+                day_records = recs
+                break
+        seen: dict[str, dict[str, Any]] = {}
+        for record in day_records:
+            symbol = str(record.get("symbol", "")).strip()
+            name = str(record.get("name", "")).strip()
+            if not symbol or not name or symbol in seen:
+                continue
+            seen[symbol] = {
+                "name": name,
+                "symbol": symbol,
+                "first_date": picked_date,
+                "tracked_pct": round(_safe_float(record.get("change_pct")), 2),
+                "score": _safe_float(record.get("score")),
+                "parent_board": str(record.get("parent_board", "")).strip(),
+                "is_close": str(record.get("source", "")) == "close_candidate",
+            }
+        # 收盘推荐优先,再按分数
+        candidates = sorted(
+            seen.values(), key=lambda item: (item.get("is_close", False), item["score"]), reverse=True
+        )[:max_items]
+        now = datetime.now()
+        start_date = (now - timedelta(days=14)).strftime("%Y%m%d")
+        end_date = now.strftime("%Y%m%d")
+        items: list[dict[str, Any]] = []
+        for candidate in candidates:
+            plain_code = "".join(ch for ch in candidate["symbol"] if ch.isdigit())[-6:]
+            try:
+                rows = source.fetch_stock_history_rows(
+                    symbol=candidate["symbol"], plain_code=plain_code, start_date=start_date, end_date=end_date
+                )
+            except Exception:
+                rows = []
+            window = rows[-days:] if rows else []
+            daily = [
+                {
+                    "date": str(row.get("日期") or row.get("date") or "")[5:],
+                    "pct": round(_safe_float(row.get("涨跌幅") or row.get("pct_change")), 2),
+                }
+                for row in window
+            ]
+            closes = [_safe_float(row.get("收盘") or row.get("close")) for row in window]
+            cum = round((closes[-1] / closes[0] - 1) * 100, 2) if len(closes) >= 2 and closes[0] > 0 else 0.0
+            items.append(
+                {
+                    "name": candidate["name"],
+                    "symbol": candidate["symbol"],
+                    "parent_board": candidate["parent_board"],
+                    "first_date": candidate["first_date"],
+                    "tracked_pct": candidate["tracked_pct"],
+                    "daily": daily,
+                    "cum": cum,
+                    "verdict": self._multiday_verdict(cum, daily),
+                }
+            )
+        return {"available": bool(items), "days": days, "items": items}
+
+    def judge_multiday(self, start: bool = False) -> dict[str, Any]:
+        """多日个股 AI 综合研判:**异步**。
+
+        数据采集(baostock 多日历史 + 季报)叠加 AI 可达 1-2 分钟,同步请求会被前端判为
+        failed to fetch,故改为后台线程执行 + 前端轮询。POST(start=True)启动或查状态。
+        """
+        if not self.ai_client.is_configured():
+            return {"ok": False, "status": "error", "error": "AI 未配置，请先在右上角填入 DeepSeek Key 并应用。"}
+        today = datetime.now().strftime("%Y-%m-%d")
+        current_syms = [it.get("symbol") for it in self._build_multiday_tracking().get("items", [])]
+        with self._multiday_job_lock:
+            job = self._multiday_job
+            if job.get("status") == "running":
+                return {"ok": True, "status": "running", "message": "AI 研判进行中，请稍候…(约 1-2 分钟)"}
+            saved = job.get("result") or self._load_multiday_judgment()
+            matches = bool(
+                isinstance(saved, dict)
+                and saved.get("ok")
+                and saved.get("date") == today
+                and current_syms
+                and set(saved.get("symbols", [])) == set(current_syms)
+            )
+            if matches:
+                # 个股集未变且当天已研判:直接返回旧结果,不重跑 AI(断链/刷新/再点都保留)。
+                return {**saved, "status": "done"}
+            if not start:
+                # 自动加载/轮询:有旧结果就先展示(即便个股集已变,标 stale),绝不擅自重跑。
+                if isinstance(saved, dict) and saved.get("ok"):
+                    return {**saved, "status": "done", "stale": True}
+                return {"ok": True, "status": "idle", "message": "点击「AI综合研判」开始(约 1-2 分钟)。"}
+            # 用户点击且(无结果/个股集已变)→ 后台重判当前个股集
+            self._multiday_job = {"status": "running", "result": None, "ts": time.monotonic()}
+            threading.Thread(target=self._run_multiday_judgment, daemon=True).start()
+            return {"ok": True, "status": "running", "message": "已开始 AI 研判，约需 1-2 分钟…"}
+
+    def _saved_multiday_judgment_view(self) -> dict[str, Any]:
+        """供页面加载时自动展示已保存的多日研判(只读,不触发 AI/baostock)。"""
+        job = self._multiday_job
+        if job.get("status") == "running":
+            return {"available": False, "running": True}
+        saved = (job.get("result") if job.get("status") == "done" else None) or self._load_multiday_judgment()
+        if isinstance(saved, dict) and saved.get("ok"):
+            return {
+                "available": True,
+                "text": saved.get("text", ""),
+                "names": saved.get("names", []),
+                "generated_at": saved.get("generated_at", ""),
+                "date": saved.get("date", ""),
+            }
+        return {"available": False}
+
+    def _run_multiday_judgment(self) -> None:
+        try:
+            result = self._compute_multiday_judgment()
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "error": f"研判失败: {exc}"}
+        with self._multiday_job_lock:
+            self._multiday_job = {"status": "done", "result": result, "ts": time.monotonic()}
+        if result.get("ok"):
+            self._save_multiday_judgment(result)  # 持久化:断链/重启后仍保留,不重跑
+
+    def _tf_summary(self, rows: list[dict[str, Any]], span: int) -> dict[str, Any]:
+        if not rows:
+            return {"ok": False}
+        window = rows[-(span + 1):] if len(rows) > span else rows
+        closes = [_safe_float(r.get("close")) for r in window if _safe_float(r.get("close")) > 0]
+        if len(closes) < 2:
+            return {"ok": False}
+        cum = round((closes[-1] / closes[0] - 1) * 100, 2)
+        direction = "走强" if cum >= 1 else ("走弱" if cum <= -1 else "震荡")
+        return {"ok": True, "cum": cum, "bars": len(closes), "direction": direction}
+
+    def _multiframe_brief(self, source: Any, symbol: str) -> dict[str, Any]:
+        """拉周线、30分钟线的简要趋势(配合多日日线,给 AI 做多周期综合判断)。"""
+        if source is None or not hasattr(source, "fetch_kline"):
+            return {}
+        plain_code = "".join(ch for ch in symbol if ch.isdigit())[-6:]
+        now = datetime.now()
+        brief: dict[str, Any] = {}
+        try:
+            weekly = source.fetch_kline(
+                symbol=symbol, plain_code=plain_code, frequency="w",
+                start_date=(now - timedelta(days=84)).strftime("%Y%m%d"), end_date=now.strftime("%Y%m%d"),
+            )
+        except Exception:
+            weekly = []
+        brief["weekly"] = self._tf_summary(weekly, span=4)
+        try:
+            m30 = source.fetch_kline(
+                symbol=symbol, plain_code=plain_code, frequency="30",
+                start_date=(now - timedelta(days=5)).strftime("%Y%m%d"), end_date=now.strftime("%Y%m%d"),
+            )
+        except Exception:
+            m30 = []
+        brief["m30"] = self._tf_summary(m30, span=8)
+        return brief
+
+    def _compute_multiday_judgment(self) -> dict[str, Any]:
+        multiday = self._build_multiday_tracking()
+        items = multiday.get("items", [])
+        if not items:
+            return {"ok": False, "error": "暂无可研判的个股(需先在盘中/盘后产生个股追踪记录)。"}
+        source = self._get_history_source()
+        futures_snapshot = self._get_futures_snapshot()
+        enriched: list[dict[str, Any]] = []
+        for item in items:
+            fundamental: dict[str, Any] = {}
+            if source is not None and hasattr(source, "fetch_stock_fundamentals"):
+                try:
+                    plain_code = "".join(ch for ch in item["symbol"] if ch.isdigit())[-6:]
+                    fundamental = source.fetch_stock_fundamentals(item["symbol"], plain_code) or {}
+                except Exception:
+                    fundamental = {}
+            multiframe = self._multiframe_brief(source, item["symbol"])
+            # 相关板块 + 期货催化：所属板块若与某商品期货相关(如有色/能源/农产品)，把期货涨跌一并给 AI。
+            futures = match_board_futures(item.get("parent_board", ""), futures_snapshot)
+            enriched.append(
+                {
+                    **item,
+                    "fundamental": fundamental,
+                    "multiframe": multiframe,
+                    "futures": futures,
+                }
+            )
+        try:
+            text = self.ai_client.summarize(build_multiday_judgment_prompt(enriched), timeout=60)
+        except Exception as exc:
+            return {"ok": False, "error": f"AI 研判失败: {exc}"}
+        return {
+            "ok": True,
+            "text": text,
+            "count": len(items),
+            "symbols": [it.get("symbol") for it in items],
+            "names": [it.get("name") for it in items],
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+    # ---- 自选股 (F)：清单持久化 + 加减仓 AI 研判 ----
+    def _load_watch_stocks(self) -> list[str]:
+        try:
+            if self._watch_stocks_path.exists():
+                data = json.loads(self._watch_stocks_path.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return [str(x).strip() for x in data if str(x).strip()][:30]
+        except Exception:
+            pass
+        return []
+
+    def _save_watch_stocks(self) -> None:
+        try:
+            self._watch_stocks_path.parent.mkdir(parents=True, exist_ok=True)
+            self._watch_stocks_path.write_text(
+                json.dumps(self._watch_stocks, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    def set_watch_stocks(self, stocks: list[str]) -> dict[str, Any]:
+        """前端同步自选股清单到服务端(供定时研判使用)。"""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in stocks or []:
+            q = str(item).strip()
+            if q and q not in seen:
+                seen.add(q)
+                cleaned.append(q)
+        self._watch_stocks = cleaned[:30]
+        self._save_watch_stocks()
+        return {"ok": True, "count": len(self._watch_stocks)}
+
+    def _get_quote_source(self) -> Any:
+        """复用的腾讯源，仅用于自选股的"代码解析 + 批量轻量报价"(不触发 baostock/成分股)。"""
+        if self._quote_source is None:
+            self._quote_source = TencentFinanceDataSource(
+                timeout=LIVE_SOURCE_TIMEOUT, auto_constituents_from_history=False
+            )
+        return self._quote_source
+
+    def _get_watch_quotes(self, ttl: float = 30.0) -> list[dict[str, Any]]:
+        """自选股的当前价格+涨跌幅(**轻量**:名字→代码只解析一次并缓存，价格用一次批量请求)。
+
+        之前用整套 ``fetch_stock_snapshot``(含 baostock 历史/资金流/关联板块)，每只约 8 秒、
+        多只叠加会让整张看板请求拖到 40-50 秒。这里只做"搜索解析(一次性)+ 一次批量行情"。
+        """
+        stocks = list(self._watch_stocks)
+        if not stocks:
+            return []
+        key = "|".join(stocks)
+        now = time.monotonic()
+        if self._watch_quotes_cache is not None:
+            ts, cached_key, payload = self._watch_quotes_cache
+            if cached_key == key and (now - ts) <= ttl:
+                return payload
+        src = self._get_quote_source()
+        resolved: list[tuple[str, str, str]] = []  # (query, symbol, resolved_name)
+        for query in stocks:
+            info = self._watch_symbol_map.get(query)
+            if info is None:
+                try:
+                    info = src._resolve_stock_symbol(query)
+                except Exception:
+                    info = None
+                if info and info.get("symbol"):
+                    self._watch_symbol_map[query] = info
+            if info and info.get("symbol"):
+                resolved.append((query, info["symbol"], info.get("name", "")))
+        symbols = [sym for _q, sym, _n in resolved]
+        rows: list[dict[str, Any]] = []
+        if symbols:
+            try:
+                rows = src._fetch_quote_rows(symbols)
+            except Exception:
+                rows = []
+        by_sym = {str(r.get("symbol", "")).lower(): r for r in rows}
+        quotes: list[dict[str, Any]] = []
+        for query, sym, rname in resolved:
+            row = by_sym.get(sym.lower(), {})
+            quotes.append(
+                {
+                    "query": query,
+                    "symbol": sym,
+                    "name": rname or str(row.get("name", "")).strip() or query,
+                    "price": round(_safe_float(row.get("price")), 2),
+                    "pct_change": round(_safe_float(row.get("pct_change")), 2),
+                }
+            )
+        self._watch_quotes_cache = (now, key, quotes)
+        return quotes
+
+    def _load_watch_judgment(self) -> dict[str, Any] | None:
+        try:
+            if self._watch_judgment_path.exists():
+                data = json.loads(self._watch_judgment_path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else None
+        except Exception:
+            pass
+        return None
+
+    def _save_watch_judgment(self, result: dict[str, Any]) -> None:
+        try:
+            self._watch_judgment_path.parent.mkdir(parents=True, exist_ok=True)
+            self._watch_judgment_path.write_text(
+                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    def _parse_watch_actions(self, text: str) -> list[dict[str, Any]]:
+        """从 AI 返回里抽出 JSON 数组(容错:截取首个 [ 到末个 ])。"""
+        if not text:
+            return []
+        start = text.find("[")
+        end = text.rfind("]")
+        if start < 0 or end <= start:
+            return []
+        try:
+            data = json.loads(text[start : end + 1])
+        except Exception:
+            return []
+        out: list[dict[str, Any]] = []
+        valid = {"加仓", "减仓", "清仓", "继续观察"}
+        if isinstance(data, list):
+            for row in data:
+                if not isinstance(row, dict):
+                    continue
+                action = str(row.get("action", "")).strip()
+                if action not in valid:
+                    action = "继续观察"
+                out.append(
+                    {
+                        "symbol": str(row.get("symbol", "")).strip(),
+                        "name": str(row.get("name", "")).strip(),
+                        "action": action,
+                        "reason": str(row.get("reason", "")).strip()[:40],
+                    }
+                )
+        return out
+
+    def _compute_watch_stock_judgment(self) -> dict[str, Any]:
+        stocks = list(self._watch_stocks)
+        if not stocks:
+            return {"ok": False, "error": "自选股为空，请先在自选股模块加入股票。"}
+        source = self._get_history_source()
+        enriched: list[dict[str, Any]] = []
+        resolved_meta: list[dict[str, Any]] = []
+        for query in stocks:
+            try:
+                snapshot, _market, _label = self.fetch_stock_snapshot(query=query, fallback_sample=False)
+            except Exception:
+                continue
+            symbol = getattr(snapshot, "symbol", "") or query
+            name = getattr(snapshot, "name", "") or query
+            tech_signals = list(getattr(snapshot, "tech_signals", []) or [])
+            # 季报(季度更新)+周线/30分(变化慢)按 symbol 缓存 30 分钟，避免每次研判都重打 baostock。
+            cached = self._watch_enrich_cache.get(symbol)
+            if cached is not None and (time.monotonic() - cached[0]) <= 1800:
+                fundamental = cached[1].get("fundamental", {})
+                multiframe = dict(cached[1].get("multiframe", {}))
+            else:
+                fundamental = {}
+                if source is not None and hasattr(source, "fetch_stock_fundamentals"):
+                    try:
+                        plain_code = "".join(ch for ch in symbol if ch.isdigit())[-6:]
+                        fundamental = source.fetch_stock_fundamentals(symbol, plain_code) or {}
+                    except Exception:
+                        fundamental = {}
+                multiframe = self._multiframe_brief(source, symbol)
+                self._watch_enrich_cache[symbol] = (
+                    time.monotonic(), {"fundamental": fundamental, "multiframe": multiframe}
+                )
+            # 日线近5日：直接用快照里现成的 recent_5d_change，省掉一次 baostock 日线请求。
+            recent5 = float(getattr(snapshot, "recent_5d_change", 0.0) or 0.0)
+            if recent5:
+                multiframe = {
+                    **multiframe,
+                    "daily": {
+                        "ok": True,
+                        "cum": round(recent5, 2),
+                        "direction": "走强" if recent5 >= 1 else ("走弱" if recent5 <= -1 else "震荡"),
+                    },
+                }
+            enriched.append(
+                {
+                    "symbol": symbol,
+                    "name": name,
+                    "pct_change": round(float(getattr(snapshot, "pct_change", 0.0) or 0.0), 2),
+                    "tech": {"signals": tech_signals},
+                    "fundamental": fundamental,
+                    "multiframe": multiframe,
+                }
+            )
+            resolved_meta.append(
+                {
+                    "symbol": symbol,
+                    "name": name,
+                    "query": query,
+                    "price": round(float(getattr(snapshot, "price", 0.0) or 0.0), 2),
+                    "pct_change": round(float(getattr(snapshot, "pct_change", 0.0) or 0.0), 2),
+                }
+            )
+        if not enriched:
+            return {"ok": False, "error": "自选股都没能取到行情，请检查代码/名称是否正确。"}
+        try:
+            text = self.ai_client.summarize(build_watch_stock_prompt(enriched), timeout=60)
+        except Exception as exc:
+            return {"ok": False, "error": f"AI 研判失败: {exc}"}
+        actions = self._parse_watch_actions(text)
+        # 按 symbol 对齐；AI 漏给的填"继续观察"
+        action_by_sym = {a["symbol"]: a for a in actions if a.get("symbol")}
+        action_by_name = {a["name"]: a for a in actions if a.get("name")}
+        results = []
+        for meta in resolved_meta:
+            a = action_by_sym.get(meta["symbol"]) or action_by_name.get(meta["name"]) or {}
+            results.append(
+                {
+                    "query": meta["query"],
+                    "symbol": meta["symbol"],
+                    "name": meta["name"],
+                    "price": meta.get("price", 0.0),
+                    "pct_change": meta.get("pct_change", 0.0),
+                    "action": a.get("action", "继续观察"),
+                    "reason": a.get("reason", ""),
+                }
+            )
+        return {
+            "ok": True,
+            "results": results,
+            "count": len(results),
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+    def _run_watch_stock_judgment(self) -> None:
+        try:
+            result = self._compute_watch_stock_judgment()
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "error": f"研判失败: {exc}"}
+        with self._watch_job_lock:
+            self._watch_job = {"status": "done", "result": result, "ts": time.monotonic()}
+        if result.get("ok"):
+            self._save_watch_judgment(result)
+
+    def judge_watch_stocks(self, start: bool = False) -> dict[str, Any]:
+        """自选股加减仓 AI 研判:异步(后台线程 + 前端轮询),同多日研判模式。"""
+        if not self.ai_client.is_configured():
+            return {"ok": False, "status": "error", "error": "AI 未配置，请先在右上角填入 DeepSeek Key 并应用。"}
+        with self._watch_job_lock:
+            job = self._watch_job
+            if job.get("status") == "running":
+                return {"ok": True, "status": "running", "message": "AI 研判进行中，请稍候…"}
+            saved = job.get("result") or self._load_watch_judgment()
+            if not start:
+                if isinstance(saved, dict) and saved.get("ok"):
+                    return {**saved, "status": "done"}
+                return {"ok": True, "status": "idle", "message": "点击「AI研判」对自选股给出加减仓建议。"}
+            self._watch_job = {"status": "running", "result": None, "ts": time.monotonic()}
+            threading.Thread(target=self._run_watch_stock_judgment, daemon=True).start()
+            return {"ok": True, "status": "running", "message": "已开始自选股 AI 研判…"}
+
+    def _saved_watch_judgment_view(self) -> dict[str, Any]:
+        job = self._watch_job
+        if job.get("status") == "running":
+            return {"available": False, "running": True}
+        saved = (job.get("result") if job.get("status") == "done" else None) or self._load_watch_judgment()
+        if isinstance(saved, dict) and saved.get("ok"):
+            return {
+                "available": True,
+                "results": saved.get("results", []),
+                "generated_at": saved.get("generated_at", ""),
+                "date": saved.get("date", ""),
+            }
+        return {"available": False}
+
     def _build_tracking_review(self) -> dict[str, Any]:
         dates = self.journal_store.latest_dates(limit=3)
         if len(dates) < 2:
@@ -1367,28 +2269,24 @@ class DashboardService:
                 "previous_date": "",
                 "entries": [],
                 "stats": {"continued": 0, "reversed": 0, "missing": 0},
+                "multiday": self._build_multiday_tracking(),
+                "multiday_judgment": self._saved_multiday_judgment_view(),
             }
 
         current_date, previous_date = dates[0], dates[1]
-        board_entries = self._build_tracking_entries(
-            previous_records=self.journal_store.best_records_by_name(previous_date, item_type="board"),
-            current_records=self.journal_store.best_records_by_name(current_date, item_type="board"),
-            item_type="board",
-            limit=4,
-        )
-        stock_entries = self._build_tracking_entries(
+        # 只看个股(收盘推荐的板块成分个股),不再追踪板块本身。
+        entries = self._build_tracking_entries(
             previous_records=self.journal_store.best_records_by_name(previous_date, item_type="stock"),
             current_records=self.journal_store.best_records_by_name(current_date, item_type="stock"),
             item_type="stock",
-            limit=6,
+            limit=8,
         )
-        entries = (board_entries + stock_entries)[:8]
         continued = sum(1 for item in entries if item.get("status") in {"延续增强", "延续但降温"})
         reversed_count = sum(1 for item in entries if item.get("status") in {"次日转弱", "冲高失效"})
         missing = sum(1 for item in entries if item.get("status") == "今日未再确认")
         summary = (
-            f"对比 {previous_date} 与 {current_date}，共追踪 {len(entries)} 个板块/个股，"
-            f"其中延续 {continued} 个，转弱 {reversed_count} 个，今日未再确认 {missing} 个。"
+            f"对比 {previous_date} 收盘与 {current_date} 的推荐个股，共 {len(entries)} 只，"
+            f"其中延续 {continued} 只，转弱 {reversed_count} 只，今日未再确认 {missing} 只。"
         )
         return {
             "summary": summary,
@@ -1396,6 +2294,8 @@ class DashboardService:
             "previous_date": previous_date,
             "entries": entries,
             "stats": {"continued": continued, "reversed": reversed_count, "missing": missing},
+            "multiday": self._build_multiday_tracking(),
+            "multiday_judgment": self._saved_multiday_judgment_view(),
         }
 
     def _build_tracking_entries(
@@ -1460,6 +2360,53 @@ class DashboardService:
         if previous_change < 0 and current_change > 0:
             return "分歧修复", f"昨日 {previous_change:.2f}% ，今日修复到 {current_change:.2f}% ，说明情绪有所回暖。"
         return "冲高失效", f"昨日 {previous_change:.2f}% ，今日 {current_change:.2f}% ，说明验证力度仍然不足。"
+
+    def _merge_open_pool_history(
+        self, generated_at: str, open_pool: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """把当前开仓候选并入当日留存(按 symbol 去重)，保留之前推荐过的，最多 12 只。
+
+        - 跨自然日自动清空(隔天重新累计)。
+        - 同一只票再次出现时，用最新数据更新涨幅/板块叠加，并把首次推荐时间标在 ``first_seen``。
+        - 当前批次的票标 ``active=True``，之前推荐但本批未再出现的标 ``active=False``。
+        """
+        day = generated_at[:10]
+        if day != self._open_pool_day:
+            self._open_pool_history = {}
+            self._open_pool_day = day
+
+        current_symbols: set[str] = set()
+        for item in open_pool:
+            symbol = item.get("symbol", "")
+            if not symbol:
+                continue
+            current_symbols.add(symbol)
+            prior = self._open_pool_history.get(symbol)
+            first_seen = prior.get("first_seen") if prior else generated_at[11:16]
+            self._open_pool_history[symbol] = {
+                **item,
+                "first_seen": first_seen or generated_at[11:16],
+                "active": True,
+            }
+        # 之前推荐、本批未再出现的，保留但标记为非当前活跃。
+        for symbol, prior in self._open_pool_history.items():
+            if symbol not in current_symbols:
+                prior["active"] = False
+
+        merged = list(self._open_pool_history.values())
+        # 排序：当前活跃优先 -> 可买(非追高)优先 -> 多板块叠加优先 -> 涨幅高优先
+        merged.sort(
+            key=lambda it: (
+                not it.get("active", False),
+                it.get("caution", False),
+                -int(it.get("board_count", 0) or 0),
+                -float(it.get("pct_change", 0.0) or 0.0),
+            )
+        )
+        merged = merged[:12]
+        # 裁剪后同步留存字典，避免无限增长。
+        self._open_pool_history = {it.get("symbol", ""): it for it in merged if it.get("symbol")}
+        return merged
 
     def _record_session_sample(
         self,
@@ -1740,6 +2687,20 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       gap: 10px;
       grid-template-columns: repeat(3, minmax(0, 1fr));
     }}
+    /* B: 市场分析(左) + 一周节奏(右) 同大小一排 */
+    .top-modules {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      align-items: stretch;
+    }}
+    .top-modules > .panel {{ margin: 0; }}
+    .market-module .market-brief {{ grid-template-columns: 1fr; gap: 8px; }}
+    .top-modules .strategy-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    @media (max-width: 900px) {{
+      .top-modules {{ grid-template-columns: 1fr; }}
+      .market-module .market-brief {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+    }}
     .market-brief-item {{
       border: 1px solid rgba(123, 182, 188, 0.14);
       border-radius: 14px;
@@ -1892,6 +2853,39 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       display: grid;
       gap: 8px;
     }}
+    /* 个股作战分区：每区固定可见约 6 条，超出可滑动 */
+    .zone-list-scroll {{
+      max-height: 432px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }}
+    .zone-list-scroll::-webkit-scrollbar {{ width: 7px; }}
+    .zone-list-scroll::-webkit-scrollbar-thumb {{ background: rgba(123, 182, 188, 0.28); border-radius: 8px; }}
+    .sub-head {{
+      font-size: 13px;
+      font-weight: 650;
+      color: var(--accent);
+      margin: 6px 0 8px;
+      letter-spacing: 0.04em;
+    }}
+    /* 开仓池：一列六个、共两列(最多 12 只)；屏幕窄时回落单列 */
+    #open-pool-list {{
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }}
+    @media (max-width: 760px) {{ #open-pool-list {{ grid-template-columns: 1fr; }} }}
+    .pool-item.retained {{ opacity: 0.72; }}
+    .pool-item .pool-first-seen {{ font-size: 11px; color: var(--muted); }}
+    /* 彩色板块标签：底框带色，不同板块不同颜色(色相由名字决定) */
+    .board-chip {{
+      display: inline-block;
+      padding: 1px 8px;
+      margin: 1px 3px 1px 0;
+      border-radius: 999px;
+      font-size: 12px;
+      line-height: 1.7;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }}
     .zone-item, .pool-item {{
       padding: 10px 12px;
       border-radius: 12px;
@@ -1899,11 +2893,94 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       color: var(--muted);
       font-size: 13px;
     }}
+    .pool-item.overlap {{
+      background: rgba(255, 176, 32, 0.08);
+      border: 1px solid rgba(255, 176, 32, 0.35);
+    }}
+    .overlap-badge {{
+      font-size: 11px;
+      font-weight: 700;
+      color: #ffb020;
+      margin-left: 6px;
+    }}
+    .zone-item.overheated {{
+      border: 1px solid rgba(255, 107, 107, 0.45);
+      background: rgba(62, 8, 18, 0.32);
+    }}
+    .overheat-badge {{
+      font-size: 11px;
+      font-weight: 700;
+      color: #ff7676;
+      margin-left: 6px;
+    }}
     .pool-grid {{
       display: grid;
       gap: 14px;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-columns: 1fr;
     }}
+    /* F: 开仓池(2/3,内部两列) + 自选股(1/3) = 一行三列 */
+    .pool-row {{
+      display: grid;
+      gap: 14px;
+      grid-template-columns: 2fr 1fr;
+      align-items: start;
+    }}
+    @media (max-width: 900px) {{ .pool-row {{ grid-template-columns: 1fr; }} }}
+    .pool-panel.watch-stock {{ background: rgba(20, 30, 48, 0.35); border-color: rgba(123, 182, 188, 0.3); }}
+    .button.tiny {{ padding: 4px 10px; font-size: 12px; }}
+    .watch-stock-controls {{ display: flex; gap: 6px; }}
+    .watch-stock-controls input {{
+      flex: 1; min-width: 0; padding: 6px 10px; border-radius: 10px;
+      border: 1px solid var(--line); background: rgba(255,255,255,0.04); color: var(--text); font-size: 13px;
+    }}
+    .watch-stock-list {{ display: flex; flex-direction: column; gap: 8px; max-height: 460px; overflow-y: auto; }}
+    .watch-stock-item {{
+      border: 1px solid rgba(123, 182, 188, 0.16); border-radius: 12px;
+      background: rgba(255,255,255,0.03); padding: 8px 10px; display: grid; gap: 4px;
+    }}
+    .watch-stock-item .ws-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; }}
+    .ws-action {{ font-size: 12px; font-weight: 700; padding: 2px 9px; border-radius: 999px; white-space: nowrap; }}
+    .ws-action.加仓 {{ background: rgba(255,107,107,0.18); color: #ff8585; border: 1px solid rgba(255,107,107,0.5); }}
+    .ws-action.减仓 {{ background: rgba(88,162,255,0.16); color: #74b3ff; border: 1px solid rgba(88,162,255,0.5); }}
+    .ws-action.清仓 {{ background: rgba(120,130,150,0.18); color: #b9c2d6; border: 1px solid rgba(120,130,150,0.5); }}
+    .ws-action.继续观察 {{ background: rgba(102,217,193,0.14); color: var(--accent); border: 1px solid rgba(102,217,193,0.4); }}
+    .ws-action.待研判 {{ background: rgba(255,255,255,0.05); color: var(--muted); border: 1px solid var(--line); }}
+    /* 自选板块输入浮窗：按名字排序的标签选择 */
+    .board-popover {{
+      position: absolute;
+      top: 100%;
+      left: 0;
+      right: 0;
+      z-index: 40;
+      margin-top: 4px;
+      max-height: 260px;
+      overflow-y: auto;
+      background: #0f1c26;
+      border: 1px solid rgba(123, 182, 188, 0.35);
+      border-radius: 12px;
+      padding: 10px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-content: flex-start;
+    }}
+    .board-popover .bp-tag {{
+      font-size: 12px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(123, 182, 188, 0.3);
+      background: rgba(255, 255, 255, 0.04);
+      cursor: pointer;
+      white-space: nowrap;
+    }}
+    .board-popover .bp-tag:hover {{ background: rgba(102, 217, 193, 0.18); border-color: var(--accent); }}
+    .board-popover .bp-empty {{ color: var(--muted); font-size: 12px; }}
+    .watch-stock-item .ws-quote {{ font-size: 13px; }}
+    .watch-stock-item .ws-price {{ font-weight: 650; }}
+    .watch-stock-item .ws-reason {{ font-size: 12px; color: var(--muted); }}
+    .watch-stock-item .chip-x {{ background: none; border: none; color: var(--muted); cursor: pointer; font-size: 15px; }}
+    .watch-stock-item .chip-x:hover {{ color: var(--danger); }}
     .pool-panel {{
       padding: 16px;
       border-radius: 18px;
@@ -1940,6 +3017,56 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       padding: 10px 12px;
       gap: 6px;
     }}
+    /* 快讯：一屏铺成 4 个格子，每格 25 条(共 100)，格子内可独立滚动 */
+    .news-list {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }}
+    @media (max-width: 1100px) {{ .news-list {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
+    @media (max-width: 640px) {{ .news-list {{ grid-template-columns: 1fr; }} }}
+    .news-col {{
+      border: 1px solid rgba(123, 182, 188, 0.16);
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.025);
+      padding: 8px 10px;
+      max-height: 520px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }}
+    .news-col::-webkit-scrollbar {{ width: 7px; }}
+    .news-col::-webkit-scrollbar-thumb {{ background: rgba(123, 182, 188, 0.28); border-radius: 8px; }}
+    .news-line {{
+      font-size: 13px;
+      line-height: 1.5;
+      padding: 4px 2px;
+      border-bottom: 1px dashed rgba(123, 182, 188, 0.12);
+    }}
+    .news-line:last-child {{ border-bottom: none; }}
+    .news-line .news-time {{ color: var(--accent-2); font-weight: 650; margin-right: 6px; white-space: nowrap; }}
+    .news-line a {{ color: var(--text); text-decoration: none; }}
+    .news-line a:hover {{ text-decoration: underline; color: var(--accent); }}
+    .news-line.is-sample {{ opacity: 0.6; }}
+    .news-source-list {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }}
+    @media (max-width: 720px) {{ .news-source-list {{ grid-template-columns: 1fr; }} }}
+    .news-source-row {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      border: 1px solid rgba(123, 182, 188, 0.14);
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.03);
+      padding: 10px 14px;
+    }}
+    .news-source-row .src-name {{ font-size: 14px; font-weight: 640; }}
+    .news-source-row .src-note {{ font-size: 12px; color: var(--muted); }}
     .source-card.slim {{
       padding: 8px 10px;
       gap: 4px;
@@ -2606,6 +3733,44 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       padding: 0 2px;
     }}
     .watch-chip .chip-x:hover {{ color: var(--danger); }}
+    .ai-judgment-switch {{
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 13px; color: var(--muted); cursor: pointer; white-space: nowrap;
+    }}
+    .ai-judgment-switch input {{ cursor: pointer; }}
+    .judgment-grid {{
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px;
+    }}
+    @media (max-width: 900px) {{ .judgment-grid {{ grid-template-columns: 1fr; }} }}
+    .judgment-card {{
+      border: 1px solid var(--line); border-radius: 14px; padding: 14px;
+      background: rgba(102, 217, 193, 0.05);
+    }}
+    .judgment-card .jc-head {{
+      display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;
+    }}
+    .judgment-card .jc-title {{ font-weight: 650; }}
+    .judgment-card .jc-pill {{ font-size: 12px; color: var(--muted); }}
+    .judgment-card .jc-time {{ font-size: 11px; color: var(--accent-2); margin-bottom: 6px; }}
+    .judgment-card .jc-text {{ font-size: 13px; line-height: 1.6; color: var(--text); white-space: pre-wrap; }}
+    .judgment-card.pending {{ opacity: 0.6; }}
+    .news-link {{ color: var(--accent); text-decoration: none; }}
+    .news-link:hover {{ text-decoration: underline; color: var(--accent-2); }}
+    .multiday-grid {{ display: grid; gap: 10px; }}
+    .multiday-row {{
+      display: grid; grid-template-columns: 1.4fr 2.6fr 0.9fr 0.9fr; gap: 10px;
+      align-items: center; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px;
+    }}
+    .multiday-row .md-name {{ font-weight: 600; }}
+    .multiday-row .md-sub {{ font-size: 12px; color: var(--muted); }}
+    .multiday-days {{ display: flex; gap: 6px; flex-wrap: wrap; }}
+    .md-day {{
+      min-width: 52px; text-align: center; font-size: 12px; padding: 3px 4px; border-radius: 8px;
+      background: rgba(123, 182, 188, 0.08);
+    }}
+    .md-day .md-d {{ color: var(--muted); font-size: 11px; }}
+    .multiday-row .md-cum {{ font-size: 16px; font-weight: 650; text-align: right; }}
+    @media (max-width: 760px) {{ .multiday-row {{ grid-template-columns: 1fr; }} }}
     #watch-grid .board-card {{
       padding: 14px;
       gap: 10px;
@@ -2734,7 +3899,7 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
         </div>
         <div class="control grow ai-config-only">
           <label for="ai-key-input">DeepSeek Key</label>
-          <input id="ai-key-input" type="password" placeholder="输入后仅保存在当前运行进程，不落盘">
+          <input id="ai-key-input" type="password" placeholder="首次输入后保存到本地配置，下次自动加载(留空则沿用已保存的)">
         </div>
         <div class="control ai-config-only">
           <label for="ai-model-input">AI模型</label>
@@ -2742,31 +3907,25 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
         </div>
         <button class="button secondary" id="save-ai-btn" type="button">应用AI视角</button>
         <div class="ai-status-pill" id="ai-status-pill">AI未接通</div>
+        <label class="ai-judgment-switch" title="开启后每天开盘09:35、早盘10:00、午盘11:25、午后14:40、盘后15:10各自动研判一次(共5次,结合大盘,省token)">
+          <input id="ai-judgment-toggle" type="checkbox"> 每日定时AI研判
+        </label>
       </div>
       <div class="feedback" id="ai-feedback"></div>
-      <div class="market-strip">
-        <div class="market-title">上证指数与市场分析</div>
-        <div class="market-main">
-          <div class="market-points" id="sh-index-points">--</div>
-          <div class="metric-value flat" id="sh-index-change">--</div>
-        </div>
-        <div class="market-summary" id="market-summary">市场分析加载中...</div>
-        <div class="market-brief">
-          <div class="market-brief-item">
-            <div class="market-brief-label">指数强弱</div>
-            <div class="market-brief-text" id="market-trend">加载中...</div>
-          </div>
-          <div class="market-brief-item">
-            <div class="market-brief-label">情绪温度</div>
-            <div class="market-brief-text" id="market-sentiment">加载中...</div>
-          </div>
-          <div class="market-brief-item">
-            <div class="market-brief-label">操作建议</div>
-            <div class="market-brief-text" id="market-action">加载中...</div>
-          </div>
-        </div>
-      </div>
       <div class="stats" id="stats"></div>
+    </section>
+
+    <section class="panel" id="ai-judgment-panel" style="display:none;">
+      <div class="panel-head">
+        <h2>每日定时 AI 研判</h2>
+        <div class="panel-tip">开启右上角开关后，开盘 09:35 / 早盘 10:00 / 午盘 11:25 / 午后 14:40 / 盘后 15:10 各自动研判一次(共 5 次，结合大盘走势，控制 token)</div>
+      </div>
+      <div style="display:flex; align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
+        <button class="button secondary tiny" id="reset-judgments-btn" type="button">重跑今日研判</button>
+        <span class="muted" style="font-size:12px;">若某次研判取到的是异常/样例数据，点此清空今日记录，已过点的窗口会在随后刷新里用实时数据依次重跑</span>
+        <span class="feedback" id="reset-judgments-feedback" style="font-size:12px;"></span>
+      </div>
+      <div class="judgment-grid" id="judgment-grid"></div>
     </section>
 
     <div class="module-tabs" id="module-tabs">
@@ -2778,36 +3937,63 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       <section class="panel" data-tab-group="intraday">
         <div class="panel-head">
           <h2>盘中热点快讯</h2>
-          <div class="panel-tip">先接财联社电报，再补腾讯财经热点，只做盘中提示，不直接替代盘后确认</div>
+          <div class="panel-tip">滚动留存当天快讯(上限100条)，最新在最上，可上下滑动查阅，点击标题跳转原文</div>
         </div>
         <div class="summary" id="intraday-news-summary">盘中热点加载中...</div>
-        <div class="source-grid" id="intraday-news-grid"></div>
+        <div class="news-list" id="intraday-news-grid"></div>
       </section>
 
       <section class="panel" data-tab-group="intraday">
         <div class="panel-head">
-          <h2>涨停驱动强势板块</h2>
-          <div class="panel-tip">优先按涨停扩散、强势梯队、单核心冲板来归纳当前最强方向</div>
+          <h2>快讯数据来源</h2>
+          <div class="panel-tip">当前接入的快讯来源、抓取状态和本次条数，方便确认更新是否正常</div>
         </div>
-        <div class="zone-grid" id="strong-board-grid"></div>
+        <div class="news-source-list" id="intraday-source-grid"></div>
       </section>
+
+      <div class="top-modules" data-tab-group="intraday">
+        <section class="panel market-module">
+          <div class="panel-head">
+            <h2>上证指数与市场分析</h2>
+            <div class="panel-tip">大盘指数与情绪、操作建议，独立成左侧模块</div>
+          </div>
+          <div class="market-main">
+            <div class="market-points" id="sh-index-points">--</div>
+            <div class="metric-value flat" id="sh-index-change">--</div>
+          </div>
+          <div class="market-summary" id="market-summary">市场分析加载中...</div>
+          <div class="market-brief">
+            <div class="market-brief-item">
+              <div class="market-brief-label">指数强弱</div>
+              <div class="market-brief-text" id="market-trend">加载中...</div>
+            </div>
+            <div class="market-brief-item">
+              <div class="market-brief-label">情绪温度</div>
+              <div class="market-brief-text" id="market-sentiment">加载中...</div>
+            </div>
+            <div class="market-brief-item">
+              <div class="market-brief-label">操作建议</div>
+              <div class="market-brief-text" id="market-action">加载中...</div>
+            </div>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-head">
+            <h2>一周节奏与仓位管控</h2>
+            <div class="panel-tip">先定节奏，再定仓位，再决定今天该开仓还是减仓</div>
+          </div>
+          <div class="summary" id="weekly-rhythm-summary">策略节奏加载中...</div>
+          <div class="position-grid" id="position-plan-grid"></div>
+          <div class="strategy-grid" id="weekly-rhythm-grid"></div>
+        </section>
+      </div>
 
       <section class="panel" data-tab-group="intraday">
         <div class="panel-head">
-          <h2>一周节奏与仓位管控</h2>
-          <div class="panel-tip">先定节奏，再定仓位，再决定今天该开仓还是减仓</div>
+          <h2>今日开仓池 + 自选股研判</h2>
+          <div class="panel-tip">左侧开仓池两列展示候选；右侧自选股可增减，AI 按每日5次定时给出加/减/清/观察建议</div>
         </div>
-        <div class="summary" id="weekly-rhythm-summary">策略节奏加载中...</div>
-        <div class="position-grid" id="position-plan-grid"></div>
-        <div class="strategy-grid" id="weekly-rhythm-grid"></div>
-      </section>
-
-      <section class="panel" data-tab-group="intraday">
-        <div class="panel-head">
-          <h2>今日开仓池与减仓池</h2>
-          <div class="panel-tip">把盘中候选池和应当降频的标的分开看，减少无计划交易</div>
-        </div>
-        <div class="pool-grid">
+        <div class="pool-row">
           <div class="pool-panel open">
             <div class="board-name-row">
               <p class="board-name">今日开仓池</p>
@@ -2815,20 +4001,25 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
             </div>
             <div class="pool-list" id="open-pool-list"></div>
           </div>
-          <div class="pool-panel reduce">
+          <div class="pool-panel watch-stock">
             <div class="board-name-row">
-              <p class="board-name">减仓池</p>
-              <span class="score-meta">冲高分歧或不宜追高的标的先降频</span>
+              <p class="board-name">自选股研判</p>
+              <button class="button secondary tiny" id="watch-stock-judge-btn" type="button">AI研判</button>
             </div>
-            <div class="pool-list" id="reduce-pool-list"></div>
+            <div class="watch-stock-controls">
+              <input id="watch-stock-input" type="text" placeholder="输入股票代码/名称，如 002371 或 北方华创">
+              <button class="button secondary tiny" id="watch-stock-add-btn" type="button">加入</button>
+            </div>
+            <div class="feedback" id="watch-stock-feedback" style="font-size:12px;"></div>
+            <div class="watch-stock-list" id="watch-stock-list"></div>
           </div>
         </div>
       </section>
 
       <section class="panel" data-tab-group="intraday">
         <div class="panel-head">
-          <h2>板块作战分区</h2>
-          <div class="panel-tip">把最强主线、试错区、观察区和减仓区明确拆开</div>
+          <h2>个股作战分区</h2>
+          <div class="panel-tip">把今日开仓池/减仓池的个股按强度与位置分到四个区，带所属板块标签，每区固定 6 条、超出可滑动</div>
         </div>
         <div class="zone-grid" id="battle-zone-grid"></div>
       </section>
@@ -2848,7 +4039,7 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       <section class="panel" data-tab-group="intraday">
         <div class="panel-head">
           <h2>盘中机会</h2>
-          <div class="panel-tip">更偏实盘跟踪，重点区分强势确认、潜在启动、冲高分歧和仅观察</div>
+          <div class="panel-tip">每个板块一张卡:含涨停驱动强度(强势分/涨停数/大涨股/龙头)与盘中阶段，下方列出最多5只候选个股</div>
         </div>
         <div class="intraday-grid" id="intraday-grid"></div>
       </section>
@@ -2866,6 +4057,17 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
         </div>
         <div class="summary" id="tracking-summary">跨日追踪加载中...</div>
         <div class="source-grid" id="tracking-grid"></div>
+        <div class="panel-head" style="margin-top: 18px;">
+          <h2>个股 5 日走势验证</h2>
+          <div class="panel-tip">对近期追踪过的个股，拉取最近 5 个交易日真实日涨幅，看推荐后实际走势与累计表现</div>
+        </div>
+        <div class="multiday-grid" id="multiday-grid"></div>
+        <div style="display:flex; align-items:center; gap:12px; margin-top:12px; flex-wrap:wrap;">
+          <button class="button secondary" id="multiday-judge-btn" type="button">AI 综合研判</button>
+          <span class="muted" style="font-size:12px;">基于 5 日走势 + 真实季报基本面给出综合判断(不含实时新闻/研报,需 DeepSeek Key)</span>
+        </div>
+        <div class="feedback" id="multiday-judge-feedback"></div>
+        <div class="analysis-result-frame" id="multiday-judge-result" style="display:none; margin-top:10px;"></div>
         <div class="panel-head" style="margin-top: 18px;">
           <h2>复盘源列表</h2>
           <div class="panel-tip">这里展示当前接入的盘后复盘来源，方便确认抓取范围和更新节奏</div>
@@ -2969,10 +4171,19 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
 
       <section class="panel" data-tab-group="intraday">
         <div class="panel-head">
-          <h2>监控告警</h2>
-          <div class="panel-tip">评分高于 60 分的板块会进入告警记录</div>
+          <h2>自选板块观察</h2>
+          <div class="panel-tip">自由增减自选板块，用盘中机会同样的方式展示它们的盘中状态(与盘后自选板块复盘共享同一份自选清单)</div>
         </div>
-        <div class="alert-list" id="alert-list"></div>
+        <div class="watch-controls" style="position:relative;">
+          <div class="control grow">
+            <label for="intraday-watch-input">输入板块名加入自选(点击可从下方列表选)</label>
+            <input id="intraday-watch-input" type="text" autocomplete="off" placeholder="例如：半导体、机器人、华为概念">
+          </div>
+          <button class="button secondary" id="intraday-add-watch-btn" type="button">加入自选</button>
+          <div class="board-popover" id="intraday-board-popover" style="display:none;"></div>
+        </div>
+        <div class="watch-chips" id="intraday-watch-chips"></div>
+        <div class="intraday-grid" id="intraday-watch-grid"></div>
       </section>
     </div>
   </div>
@@ -2986,6 +4197,7 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       tdxPreview: null,
       watchlist: [],
       watchBoards: [],
+      watchStocks: [],
       analysisModes: {{
         policy: "summary",
         stock: "summary",
@@ -2997,6 +4209,7 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
     }};
 
     const storageKey = "a_share_monitor_watchlist";
+    const watchStockKey = "a_share_monitor_watch_stocks";
     const elements = {{
       moduleTabs: Array.from(document.querySelectorAll("[data-tab-target]")),
       tabGroups: Array.from(document.querySelectorAll("[data-tab-group]")),
@@ -3006,6 +4219,9 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       aiModelInput: document.getElementById("ai-model-input"),
       saveAiBtn: document.getElementById("save-ai-btn"),
       aiStatusPill: document.getElementById("ai-status-pill"),
+      aiJudgmentToggle: document.getElementById("ai-judgment-toggle"),
+      aiJudgmentPanel: document.getElementById("ai-judgment-panel"),
+      judgmentGrid: document.getElementById("judgment-grid"),
       aiFeedback: document.getElementById("ai-feedback"),
       sourcePill: document.getElementById("source-pill"),
       shIndexPoints: document.getElementById("sh-index-points"),
@@ -3021,15 +4237,32 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       weeklyRhythmGrid: document.getElementById("weekly-rhythm-grid"),
       openPoolList: document.getElementById("open-pool-list"),
       reducePoolList: document.getElementById("reduce-pool-list"),
+      watchStockInput: document.getElementById("watch-stock-input"),
+      watchStockAddBtn: document.getElementById("watch-stock-add-btn"),
+      watchStockJudgeBtn: document.getElementById("watch-stock-judge-btn"),
+      watchStockFeedback: document.getElementById("watch-stock-feedback"),
+      watchStockList: document.getElementById("watch-stock-list"),
       battleZoneGrid: document.getElementById("battle-zone-grid"),
       intradayGrid: document.getElementById("intraday-grid"),
+      intradayWatchGrid: document.getElementById("intraday-watch-grid"),
+      intradayWatchChips: document.getElementById("intraday-watch-chips"),
+      intradayWatchInput: document.getElementById("intraday-watch-input"),
+      intradayAddWatchBtn: document.getElementById("intraday-add-watch-btn"),
+      intradayBoardPopover: document.getElementById("intraday-board-popover"),
       intradayNewsSummary: document.getElementById("intraday-news-summary"),
       intradayNewsGrid: document.getElementById("intraday-news-grid"),
+      intradaySourceGrid: document.getElementById("intraday-source-grid"),
+      reviewNewsSummary: document.getElementById("review-news-summary"),
+      reviewNewsGrid: document.getElementById("review-news-grid"),
       reviewSourceGrid: document.getElementById("review-source-grid"),
       reviewDigestSummary: document.getElementById("review-digest-summary"),
       reviewDigestGrid: document.getElementById("review-digest-grid"),
       trackingSummary: document.getElementById("tracking-summary"),
       trackingGrid: document.getElementById("tracking-grid"),
+      multidayGrid: document.getElementById("multiday-grid"),
+      multidayJudgeBtn: document.getElementById("multiday-judge-btn"),
+      multidayJudgeFeedback: document.getElementById("multiday-judge-feedback"),
+      multidayJudgeResult: document.getElementById("multiday-judge-result"),
       reviewWorkflow: document.getElementById("review-workflow"),
       tdxInput: document.getElementById("tdx-input"),
       previewTdxBtn: document.getElementById("preview-tdx-btn"),
@@ -3122,6 +4355,91 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
         return "鍖椾氦鎵€";
       }}
       return "";
+    }}
+
+    function renderScheduledAi(data) {{
+      const sa = data && data.scheduled_ai ? data.scheduled_ai : null;
+      if (elements.aiJudgmentToggle && sa) elements.aiJudgmentToggle.checked = !!sa.enabled;
+      if (!elements.aiJudgmentPanel) return;
+      if (!sa || !sa.enabled) {{ elements.aiJudgmentPanel.style.display = "none"; return; }}
+      elements.aiJudgmentPanel.style.display = "";
+      const windows = Array.isArray(sa.windows) ? sa.windows : [];
+      elements.judgmentGrid.innerHTML = windows.map((w) => {{
+        // 研判时间：把完整日期+时间标注出来(盘后总结隔天回看也能确认是哪次研判)。
+        const judgedFull = w.done ? String(w.judged_at).replace("T", " ").slice(0, 16) : "";
+        const timeLine = w.done
+          ? `<div class="jc-time">研判时间：${{judgedFull}}</div>`
+          : "";
+        return `
+        <article class="judgment-card ${{w.done ? "" : "pending"}}">
+          <div class="jc-head">
+            <span class="jc-title">${{w.label}}</span>
+            <span class="jc-pill">${{w.done ? (String(w.judged_at).slice(11, 16) + " 已研判") : (sa.configured ? ("待 " + w.time) : "未配置AI")}}</span>
+          </div>
+          ${{timeLine}}
+          <div class="jc-text">${{w.done ? w.text : (sa.configured ? "到点后自动研判一次(共5次/天)" : "请先在右上角配置 DeepSeek Key")}}</div>
+        </article>
+      `;
+      }}).join("");
+    }}
+
+    async function pollMultidayJudge(attempt) {{
+      try {{
+        const resp = await fetch("/api/multiday-judgment", {{
+          method: "POST", headers: {{ "Content-Type": "application/json" }}, body: "{{}}",
+        }});
+        const r = await resp.json();
+        if (r.status === "running") {{
+          if (attempt > 45) {{
+            elements.multidayJudgeFeedback.textContent = "研判耗时较长，请稍后再点一次查看结果。";
+            elements.multidayJudgeFeedback.className = "feedback error";
+            return;
+          }}
+          elements.multidayJudgeFeedback.textContent = `AI 研判进行中…已等待 ${{attempt * 4}} 秒(数据采集+AI 约需 1-2 分钟)`;
+          elements.multidayJudgeFeedback.className = "feedback";
+          setTimeout(() => pollMultidayJudge(attempt + 1), 4000);
+          return;
+        }}
+        if (!r.ok) {{
+          elements.multidayJudgeFeedback.textContent = r.error || "研判失败";
+          elements.multidayJudgeFeedback.className = "feedback error";
+          return;
+        }}
+        elements.multidayJudgeFeedback.textContent = `已研判 ${{r.count}} 只 | ${{r.generated_at}}`;
+        elements.multidayJudgeFeedback.className = "feedback";
+        elements.multidayJudgeResult.style.display = "";
+        const mjTime = String(r.generated_at || "").replace("T", " ").slice(0, 16);
+        elements.multidayJudgeResult.innerHTML = `<div class="jc-time">研判时间：${{mjTime || "--"}}</div><div class="jc-text">${{r.text}}</div>`;
+      }} catch (error) {{
+        elements.multidayJudgeFeedback.textContent = error.message || "研判失败";
+        elements.multidayJudgeFeedback.className = "feedback error";
+      }}
+    }}
+
+    async function runMultidayJudge() {{
+      if (!elements.multidayJudgeFeedback) return;
+      elements.multidayJudgeFeedback.textContent = "已开始 AI 研判，约需 1-2 分钟,请勿离开本页…";
+      elements.multidayJudgeFeedback.className = "feedback";
+      pollMultidayJudge(1);
+    }}
+
+    async function toggleAiJudgment() {{
+      try {{
+        const resp = await fetch("/api/ai-judgment", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ enabled: elements.aiJudgmentToggle.checked }}),
+        }});
+        const sa = await resp.json();
+        if (state.dashboardData) {{
+          state.dashboardData.scheduled_ai = sa;
+          renderScheduledAi(state.dashboardData);
+        }}
+        await refresh();
+      }} catch (error) {{
+        elements.aiFeedback.textContent = error.message || "研判开关切换失败";
+        elements.aiFeedback.className = "feedback error";
+      }}
     }}
 
     function renderAiMeta(meta) {{
@@ -3359,6 +4677,74 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       }}
     }}
 
+    // 自选板块输入浮窗：拉取当前档(行业/概念)全部板块名，按名字排序，标签可点选。
+    const boardNamePool = {{}};
+    async function loadBoardNames(sector) {{
+      if (boardNamePool[sector]) return boardNamePool[sector];
+      try {{
+        const resp = await fetch(`/api/board-names?sector_type=${{encodeURIComponent(sector)}}`);
+        const data = await resp.json();
+        boardNamePool[sector] = Array.isArray(data.names) ? data.names : [];
+      }} catch (error) {{
+        boardNamePool[sector] = [];
+      }}
+      return boardNamePool[sector];
+    }}
+    function renderBoardPopover() {{
+      const pop = elements.intradayBoardPopover;
+      if (!pop) return;
+      const sector = state.sectorType || "industry";
+      const all = boardNamePool[sector] || [];
+      const kw = (elements.intradayWatchInput.value || "").trim();
+      const watched = new Set((state.watchlist || []).map((it) => it.name));
+      let list = all.filter((n) => !watched.has(n));
+      if (kw) list = list.filter((n) => n.includes(kw));
+      list = list.slice(0, 80);
+      if (!list.length) {{
+        pop.innerHTML = `<span class="bp-empty">${{all.length ? "无匹配板块" : "板块列表加载中…"}}</span>`;
+      }} else {{
+        pop.innerHTML = list.map((n) => `<span class="bp-tag" data-bp-name="${{n}}">${{n}}</span>`).join("");
+        pop.querySelectorAll("[data-bp-name]").forEach((tag) => {{
+          tag.addEventListener("mousedown", (e) => {{
+            e.preventDefault();  // 防止 input blur 抢先
+            elements.intradayWatchInput.value = tag.getAttribute("data-bp-name");
+            pop.style.display = "none";
+            addIntradayWatch();
+          }});
+        }});
+      }}
+      pop.style.display = "flex";
+    }}
+    async function showBoardPopover() {{
+      if (!elements.intradayBoardPopover) return;
+      await loadBoardNames(state.sectorType || "industry");
+      renderBoardPopover();
+    }}
+
+    async function addIntradayWatch() {{
+      // 盘中自选板块观察的加入入口，与盘后自选共享同一份清单。
+      if (!elements.intradayWatchInput) return;
+      const boardName = elements.intradayWatchInput.value.trim();
+      if (!boardName) return;
+      try {{
+        const payload = await fetchSingleBoard({{ name: boardName, sectorType: state.sectorType }});
+        const resolved = normalizeWatchItem({{
+          name: payload.board?.name || boardName,
+          sectorType: payload.sector_type || state.sectorType,
+        }});
+        if (resolved && !isWatched(resolved.name, resolved.sectorType)) {{
+          state.watchlist = [...state.watchlist, resolved];
+          saveWatchlist();
+        }}
+        elements.intradayWatchInput.value = "";
+        await refresh();
+      }} catch (error) {{
+        if (elements.intradayWatchChips) {{
+          elements.intradayWatchChips.innerHTML = `<span class="feedback error">${{error.message || "板块拉取失败"}}</span>`;
+        }}
+      }}
+    }}
+
     async function analyzeStock() {{
       const query = elements.stockInput.value.trim();
       if (!query) {{
@@ -3530,6 +4916,31 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       return `${{prefix}}${{numeric.toFixed(2)}}%`;
     }}
 
+    // 板块名 -> 稳定的颜色(同名永远同色，不同板块不同色)。用字符串哈希取色相。
+    function boardHue(name) {{
+      const text = String(name || "");
+      let hash = 0;
+      for (let i = 0; i < text.length; i++) {{
+        hash = (hash * 31 + text.charCodeAt(i)) % 360;
+      }}
+      return hash;
+    }}
+    // 兜底解码 unicode 转义(历史持久化数据可能存了转义名字)
+    function decodeUnicodeName(s) {{
+      s = String(s == null ? "" : s);
+      if (s.indexOf("\\\\u") < 0) return s;
+      try {{
+        return s.replace(/\\\\u([0-9a-fA-F]{{4}})/g, (m, h) => String.fromCharCode(parseInt(h, 16)));
+      }} catch (e) {{ return s; }}
+    }}
+
+    function boardChip(name) {{
+      const label = String(name || "--");
+      const hue = boardHue(label);
+      const style = `background: hsla(${{hue}}, 70%, 45%, 0.18); border-color: hsla(${{hue}}, 70%, 55%, 0.55); color: hsl(${{hue}}, 80%, 78%);`;
+      return `<span class="board-chip" style="${{style}}">${{label}}</span>`;
+    }}
+
     function renderStats(data) {{
       const market = data.market || {{}};
       const stats = data.stats || {{}};
@@ -3548,6 +4959,7 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
     }}
 
     function renderStrongBoards(data) {{
+      if (!elements.strongBoardGrid) return;  // 已并入盘中机会明细，强势板块独立网格已移除
       const boards = Array.isArray(data.strong_boards_digest) ? data.strong_boards_digest : [];
       if (!boards.length) {{
         elements.strongBoardGrid.innerHTML = `<div class="muted">当前还没有识别到足够清晰的涨停驱动强势板块。</div>`;
@@ -3593,37 +5005,82 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       elements.marketAction.textContent = brief.action || "加载中...";
     }}
 
+    // 快讯 4 列(每列最多 25 条)渲染，盘中与盘后复盘共用。
+    function renderNewsColumns(container, items, emptyText) {{
+      if (!container) return;
+      if (!items.length) {{
+        container.innerHTML = `<div class="muted">${{emptyText || "当前没有可展示的快讯。"}}</div>`;
+        return;
+      }}
+      const lineHtml = (item) => {{
+        const title = item.title || "";
+        const titleHtml = item.url && !item.is_sample
+          ? `<a href="${{item.url}}" target="_blank" rel="noopener">${{title}}</a>`
+          : title;
+        return `
+          <div class="news-line${{item.is_sample ? " is-sample" : ""}}">
+            <span class="news-time">${{item.published_at || "--"}}</span>${{titleHtml}}
+          </div>
+        `;
+      }};
+      const perCol = 25;
+      const columns = 4;
+      const capped = items.slice(0, perCol * columns);
+      let cols = "";
+      for (let c = 0; c < columns; c++) {{
+        const chunk = capped.slice(c * perCol, (c + 1) * perCol);
+        if (!chunk.length) continue;
+        cols += `<div class="news-col">${{chunk.map(lineHtml).join("")}}</div>`;
+      }}
+      container.innerHTML = cols;
+    }}
+
+    function renderReviewNews(data) {{
+      if (!elements.reviewNewsGrid) return;  // 盘后快讯已移除(与盘中重复)
+      const payload = data.intraday_hot_news || {{}};
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      if (elements.reviewNewsSummary) {{
+        elements.reviewNewsSummary.textContent = payload.summary
+          ? `当天快讯回顾(同盘中数据源)：${{payload.summary}}`
+          : "当天快讯回顾。";
+      }}
+      renderNewsColumns(elements.reviewNewsGrid, items, "当前没有可展示的当天快讯。");
+    }}
+
     function renderIntradayNews(data) {{
       const payload = data.intraday_hot_news || {{}};
       const items = Array.isArray(payload.items) ? payload.items : [];
       const statuses = Array.isArray(payload.statuses) ? payload.statuses : [];
       elements.intradayNewsSummary.textContent = payload.summary || "当前还没有盘中热点快讯。";
-      if (!items.length) {{
-        elements.intradayNewsGrid.innerHTML = `<div class="muted">当前没有可展示的盘中热点。</div>`;
-        return;
-      }}
 
-      const statusMap = new Map(statuses.map((item) => [item.source_name, item]));
-      elements.intradayNewsGrid.innerHTML = items.map((item) => {{
-        const status = statusMap.get(item.source_name) || {{}};
-        const badgeClass = item.is_sample ? "level-watch" : "level-focus";
-        const freshness = item.freshness_label || "时间待确认";
-        return `
-          <article class="source-card compact">
-            <div class="source-title">
-              <p class="source-name">${{item.source_name || "盘中快讯"}}</p>
-              <span class="level-badge ${{badgeClass}}">${{item.is_sample ? "示例" : freshness}}</span>
-            </div>
-            <div><strong>${{item.title || ""}}</strong></div>
-            <div class="source-meta-row">
-              <span class="source-chip">发布时间：${{item.published_at || "--"}}</span>
-              <span class="source-chip">抓取时间：${{(item.fetched_at || "").slice(11, 16) || "--"}}</span>
-            </div>
-            <div class="muted clamp-2">${{item.snippet || status.note || ""}}</div>
-            <div class="tags">${{(item.keywords || []).map((keyword) => `<span class="tag">${{keyword}}</span>`).join("")}}</div>
-          </article>
-        `;
-      }}).join("");
+      // 快讯：一屏铺成 4 个格子(列)，每格最多 25 条，最新在最上。
+      renderNewsColumns(elements.intradayNewsGrid, items, "当前没有可展示的盘中热点。");
+
+      // 数据来源：独立窗口，列表显示来源名字与抓取状态。
+      if (elements.intradaySourceGrid) {{
+        if (!statuses.length) {{
+          elements.intradaySourceGrid.innerHTML = `<div class="muted">暂无来源状态。</div>`;
+        }} else {{
+          const statusText = {{ ok: "正常", fallback: "示例占位", empty: "无内容", error: "抓取失败" }};
+          const statusClass = {{ ok: "level-focus", fallback: "level-watch", empty: "level-watch", error: "level-down" }};
+          elements.intradaySourceGrid.innerHTML = statuses.map((src) => {{
+            const label = statusText[src.status] || src.status || "--";
+            const cls = statusClass[src.status] || "level-watch";
+            return `
+              <div class="news-source-row">
+                <div>
+                  <div class="src-name">${{src.source_name || "未知来源"}}</div>
+                  <div class="src-note">${{src.note || ""}}</div>
+                </div>
+                <div style="text-align:right; white-space:nowrap;">
+                  <span class="level-badge ${{cls}}">${{label}}</span>
+                  <div class="src-note">本次 ${{src.item_count || 0}} 条</div>
+                </div>
+              </div>
+            `;
+          }}).join("");
+        }}
+      }}
     }}
 
     function renderWeeklyRhythm(data) {{
@@ -3677,19 +5134,32 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
         if (!items.length) {{
           return `<div class="muted">${{emptyText}}</div>`;
         }}
-        return items.map((item) => `
-          <article class="pool-item">
+        return items.map((item) => {{
+          const boardsArr = Array.isArray(item.boards) && item.boards.length ? item.boards : (item.board_name ? [item.board_name] : []);
+          const count = item.board_count || boardsArr.length || 0;
+          // 多板块/多概念叠加：count>=2 时高亮，越多说明多主线共振、更值得关注。
+          const overlapBadge = count >= 2 ? ` <span class="overlap-badge">🔥 ${{count}}板块叠加</span>` : ``;
+          const boardTags = boardsArr.length
+            ? boardsArr.map((b) => boardChip(b)).join("")
+            : `<span class="muted">--</span>`;
+          // 留存(本批未再出现的历史推荐)淡显，并标注首次推荐时间。
+          const retained = isOpen && item.active === false;
+          const firstSeen = item.first_seen ? `<span class="pool-first-seen">${{retained ? "已留存" : "首次"}} ${{item.first_seen}}</span>` : ``;
+          return `
+          <article class="pool-item${{count >= 2 ? " overlap" : ""}}${{retained ? " retained" : ""}}">
             <div class="board-name-row">
-              <strong>${{item.name || "--"}}</strong>
+              <strong>${{item.name || "--"}}${{overlapBadge}}</strong>
               <span class="score-meta">${{item.symbol || "--"}}${{isOpen ? (item.caution ? ` <span style="color: var(--accent-2);">⚠ 追高谨慎</span>` : ` <span style="color: var(--good);">可关注</span>`) : ``}}</span>
             </div>
             <div class="score-meta">
-              所属板块：${{item.board_name || "--"}} |
-              涨跌幅 <span class="${{valueClass(item.pct_change)}}">${{formatPct(item.pct_change)}}</span>
+              ${{boardTags}}
+              <span class="${{valueClass(item.pct_change)}}">${{formatPct(item.pct_change)}}</span>
+              ${{firstSeen}}
             </div>
             <div class="leader-reason">${{item.hint || "等待更明确的资金与承接信号。"}}</div>
           </article>
-        `).join("");
+        `;
+        }}).join("");
       }};
 
       elements.openPoolList.innerHTML = renderPoolItems(
@@ -3697,11 +5167,13 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
         "当前没有满足条件的开仓候选，先耐心等待更好的时点。",
         true
       );
-      elements.reducePoolList.innerHTML = renderPoolItems(
-        reducePool,
-        "当前没有明显需要减仓或回避的个股。",
-        false
-      );
+      if (elements.reducePoolList) {{
+        elements.reducePoolList.innerHTML = renderPoolItems(
+          reducePool,
+          "当前没有明显需要减仓或回避的个股。",
+          false
+        );
+      }}
     }}
 
     function renderBattleZones(data) {{
@@ -3712,28 +5184,37 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       }}
 
       elements.battleZoneGrid.innerHTML = zones.map((zone) => {{
-        const boards = Array.isArray(zone.boards) ? zone.boards : [];
-        const boardHtml = boards.length
-          ? boards.map((item) => `
+        const stocks = Array.isArray(zone.stocks) ? zone.stocks : [];
+        const stockHtml = stocks.length
+          ? stocks.map((item) => {{
+              const boardsArr = Array.isArray(item.boards) ? item.boards : [];
+              const tags = boardsArr.length
+                ? boardsArr.map((b) => boardChip(b)).join("")
+                : `<span class="muted">--</span>`;
+              const overlap = (item.board_count || 0) >= 2
+                ? ` <span class="overlap-badge">🔥${{item.board_count}}</span>`
+                : ``;
+              return `
               <article class="zone-item">
                 <div class="board-name-row">
-                  <strong>${{item.name || "--"}}</strong>
-                  <span class="level-badge ${{intradayStageClass(item.stage)}}">${{item.stage || "仅观察"}}</span>
+                  <strong>${{item.name || "--"}}${{overlap}}</strong>
+                  <span class="score-meta">${{item.symbol || "--"}} | <span class="${{valueClass(item.pct_change)}}">${{formatPct(item.pct_change)}}</span></span>
                 </div>
-                <div class="score-meta">机会分：${{Number(item.score || 0).toFixed(1)}}</div>
-                <div class="leader-reason">${{item.summary || ""}}</div>
+                <div class="score-meta">强度 <strong style="color:var(--accent);">${{Number(item.strength || 0).toFixed(0)}}</strong> · ${{tags}}</div>
+                ${{item.hint ? `<div class="leader-reason">${{item.hint}}</div>` : ""}}
               </article>
-            `).join("")
-          : `<div class="muted">当前分区暂无明确板块。</div>`;
+            `;
+            }}).join("")
+          : `<div class="muted">当前分区暂无个股。</div>`;
 
         return `
           <article class="zone-card ${{zone.accent || "blue"}}">
             <div class="board-name-row">
               <p class="board-name">${{zone.zone || "作战分区"}}</p>
-              <span class="score-meta">${{boards.length}} 个板块</span>
+              <span class="score-meta">${{stocks.length}} 只</span>
             </div>
             <div class="summary">${{zone.tip || ""}}</div>
-            <div class="zone-list">${{boardHtml}}</div>
+            <div class="zone-list zone-list-scroll">${{stockHtml}}</div>
           </article>
         `;
       }}).join("");
@@ -3948,15 +5429,23 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       return "level-watch";
     }}
 
-    function renderIntradayBoards(boards) {{
+    function renderIntradayBoards(boards, container, emptyText) {{
+      const target = container || elements.intradayGrid;
+      if (!target) return;
       if (!boards.length) {{
-        elements.intradayGrid.innerHTML = `<div class="muted">当前还没有足够明确的盘中机会信号。</div>`;
+        target.innerHTML = `<div class="muted">${{emptyText || "当前还没有足够明确的盘中机会信号。"}}</div>`;
         return;
       }}
-      elements.intradayGrid.innerHTML = boards.map((board) => {{
+      target.innerHTML = boards.map((board) => {{
         const intraday = board.intraday || {{}};
         const metrics = board.metrics || {{}};
-        const stocks = Array.isArray(intraday.preferred_stocks) ? intraday.preferred_stocks.slice(0, 3) : [];
+        const strength = board.strength || {{}};
+        const stocks = Array.isArray(intraday.preferred_stocks) ? intraday.preferred_stocks.slice(0, 5) : [];
+        // 龙头观察股(原"涨停驱动强势板块"里的核心股)
+        const leaders = Array.isArray(board.leaders) ? board.leaders.slice(0, 2) : [];
+        const leaderText = leaders.length
+          ? leaders.map((it) => `${{it.name || ""}}${{it.style ? "/" + it.style : ""}}`).join("、")
+          : "";
         return `
           <article class="intraday-card">
             <div class="board-head">
@@ -3969,6 +5458,7 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
               </div>
               <span class="level-badge ${{intradayStageClass(intraday.stage)}}">${{intraday.stage || "仅观察"}}</span>
             </div>
+            <div class="score-meta">强势分 ${{Number(strength.strength_score || 0).toFixed(0)}} | 涨停 ${{metrics.limit_up_count ?? 0}} | 大涨股 ${{metrics.strong_up_count ?? 0}}${{leaderText ? ` | 龙头 ${{leaderText}}` : ""}}</div>
             <div class="intraday-note">${{intraday.reason || ""}}</div>
             <div class="summary">${{intraday.action || ""}}</div>
             <div class="intraday-stock-list">
@@ -3986,6 +5476,161 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
           </article>
         `;
       }}).join("");
+    }}
+
+    function renderIntradayWatch() {{
+      // 自选板块观察：复用自选板块清单，用盘中机会同样的卡片展示，可增减。
+      if (elements.intradayWatchChips) {{
+        const list = state.watchlist || [];
+        const sectorLabel = (s) => (s === "concept" ? "概念" : "行业");
+        elements.intradayWatchChips.innerHTML = list.length
+          ? list.map((item) => `
+              <span class="watch-chip">${{item.name}}<span class="score-meta">${{sectorLabel(item.sectorType)}}</span>
+                <button class="chip-x" type="button" data-iw-unwatch="${{item.name}}" data-iw-sector="${{item.sectorType}}" title="移除自选">×</button>
+              </span>`).join("")
+          : `<span class="muted">还没有自选板块，输入板块名加入(例如 半导体、机器人、华为概念)。</span>`;
+        elements.intradayWatchChips.querySelectorAll("[data-iw-unwatch]").forEach((btn) => {{
+          btn.addEventListener("click", () => toggleWatch(btn.getAttribute("data-iw-unwatch"), btn.getAttribute("data-iw-sector")));
+        }});
+      }}
+      renderIntradayBoards(
+        state.watchBoards || [],
+        elements.intradayWatchGrid,
+        "还没有自选板块。在上方输入板块名加入后，这里会用盘中机会同样的方式展示。"
+      );
+    }}
+
+    // ---- 自选股(F)：清单 localStorage + 同步服务端 + AI 加减仓研判 ----
+    function loadWatchStocks() {{
+      try {{
+        const raw = localStorage.getItem(watchStockKey);
+        const arr = raw ? JSON.parse(raw) : [];
+        state.watchStocks = Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : [];
+      }} catch (error) {{
+        state.watchStocks = [];
+      }}
+    }}
+
+    async function saveWatchStocks() {{
+      try {{
+        localStorage.setItem(watchStockKey, JSON.stringify(state.watchStocks));
+      }} catch (error) {{}}
+      // 同步到服务端，供每日 4 次定时研判使用。
+      try {{
+        await fetch("/api/watch-stocks", {{
+          method: "POST", headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ stocks: state.watchStocks }}),
+        }});
+      }} catch (error) {{}}
+    }}
+
+    function renderWatchStocks(judgment) {{
+      if (!elements.watchStockList) return;
+      const list = state.watchStocks || [];
+      if (!list.length) {{
+        elements.watchStockList.innerHTML = `<div class="muted">还没有自选股。输入代码/名称加入，AI 会按每日5次定时给出加/减/清/观察建议。</div>`;
+        return;
+      }}
+      const results = (judgment && judgment.available && Array.isArray(judgment.results)) ? judgment.results : [];
+      const byQuery = new Map();
+      results.forEach((r) => {{
+        if (r.query) byQuery.set(r.query, r);
+        if (r.name) byQuery.set(r.name, r);
+        if (r.symbol) byQuery.set(r.symbol, r);
+      }});
+      // 当前价格/涨跌幅(实时，每次刷新更新)，优先于研判时点的价格。
+      const quotes = (state.dashboardData && Array.isArray(state.dashboardData.watch_stock_quotes)) ? state.dashboardData.watch_stock_quotes : [];
+      const quoteByQuery = new Map();
+      quotes.forEach((qt) => {{
+        if (qt.query) quoteByQuery.set(qt.query, qt);
+        if (qt.name) quoteByQuery.set(qt.name, qt);
+        if (qt.symbol) quoteByQuery.set(qt.symbol, qt);
+      }});
+      const judgedAt = (judgment && judgment.generated_at) ? String(judgment.generated_at).replace("T", " ").slice(5, 16) : "";
+      elements.watchStockList.innerHTML = list.map((q) => {{
+        const r = byQuery.get(q) || {{}};
+        const qt = quoteByQuery.get(q) || {{}};
+        const action = r.action || "待研判";
+        const name = decodeUnicodeName(qt.name || r.name || q);
+        const symbol = qt.symbol || r.symbol || "";
+        const label = `${{name}}${{symbol ? ` (${{symbol}})` : ""}}`;
+        const price = (qt.price !== undefined) ? qt.price : r.price;
+        const pct = (qt.pct_change !== undefined) ? qt.pct_change : r.pct_change;
+        const hasQuote = (price !== undefined && price !== null && Number(price) > 0);
+        const priceHtml = hasQuote
+          ? `<span class="ws-quote"><span class="ws-price">${{Number(price).toFixed(2)}}</span> <span class="${{valueClass(pct)}}">${{formatPct(pct)}}</span></span>`
+          : "";
+        return `
+          <article class="watch-stock-item">
+            <div class="ws-top">
+              <strong>${{label}}</strong>
+              <span style="display:flex; align-items:center; gap:6px;">
+                <span class="ws-action ${{action}}">${{action}}</span>
+                <button class="chip-x" type="button" data-ws-remove="${{q}}" title="移除">×</button>
+              </span>
+            </div>
+            ${{priceHtml}}
+            ${{r.reason ? `<div class="ws-reason">${{r.reason}}${{judgedAt ? ` · ${{judgedAt}}` : ""}}</div>` : ""}}
+          </article>
+        `;
+      }}).join("");
+      elements.watchStockList.querySelectorAll("[data-ws-remove]").forEach((btn) => {{
+        btn.addEventListener("click", () => removeWatchStock(btn.getAttribute("data-ws-remove")));
+      }});
+    }}
+
+    async function addWatchStock() {{
+      if (!elements.watchStockInput) return;
+      const q = elements.watchStockInput.value.trim();
+      if (!q) return;
+      if (!state.watchStocks.includes(q)) {{
+        state.watchStocks = [...state.watchStocks, q].slice(0, 30);
+        await saveWatchStocks();
+      }}
+      elements.watchStockInput.value = "";
+      renderWatchStocks(state.dashboardData && state.dashboardData.watch_stock_judgment);
+    }}
+
+    async function removeWatchStock(q) {{
+      state.watchStocks = state.watchStocks.filter((x) => x !== q);
+      await saveWatchStocks();
+      renderWatchStocks(state.dashboardData && state.dashboardData.watch_stock_judgment);
+    }}
+
+    async function pollWatchStockJudge(attempt) {{
+      try {{
+        const resp = await fetch("/api/watch-stock-judgment", {{
+          method: "POST", headers: {{ "Content-Type": "application/json" }}, body: "{{}}",
+        }});
+        const r = await resp.json();
+        if (r.status === "running") {{
+          if (attempt > 45) {{
+            elements.watchStockFeedback.textContent = "研判耗时较长，请稍后再点一次查看结果。";
+            return;
+          }}
+          elements.watchStockFeedback.textContent = `AI 研判中…已等待 ${{attempt * 4}} 秒`;
+          setTimeout(() => pollWatchStockJudge(attempt + 1), 4000);
+          return;
+        }}
+        if (!r.ok) {{
+          elements.watchStockFeedback.textContent = r.error || "研判失败";
+          return;
+        }}
+        elements.watchStockFeedback.textContent = `已研判 ${{r.count || (r.results||[]).length}} 只 | ${{String(r.generated_at||"").replace("T"," ").slice(5,16)}}`;
+        if (state.dashboardData) state.dashboardData.watch_stock_judgment = {{ available: true, results: r.results || [], generated_at: r.generated_at, date: r.date }};
+        renderWatchStocks(state.dashboardData && state.dashboardData.watch_stock_judgment);
+      }} catch (error) {{
+        elements.watchStockFeedback.textContent = error.message || "研判失败";
+      }}
+    }}
+
+    function runWatchStockJudge() {{
+      if (!state.watchStocks.length) {{
+        elements.watchStockFeedback.textContent = "请先加入自选股。";
+        return;
+      }}
+      elements.watchStockFeedback.textContent = "已开始 AI 研判…";
+      pollWatchStockJudge(1);
     }}
 
     function renderPolicyResult() {{
@@ -4103,15 +5748,43 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       elements.trackingGrid.innerHTML = trackingEntries.map((item) => `
         <article class="source-card">
           <div class="source-title">
-            <p class="source-name">${{item.name || "待确认"}}</p>
+            <p class="source-name">${{item.name || "待确认"}}${{item.parent_board ? ` <span class="tag">${{item.parent_board}}</span>` : ""}}</p>
             <span class="level-badge ${{item.status === "延续增强" ? "level-main" : item.status === "次日转弱" || item.status === "冲高失效" ? "level-noise" : "level-watch"}}">${{item.status || "待跟踪"}}</span>
           </div>
-          <div class="source-kv">类型：${{item.item_type === "board" ? "板块" : "个股"}}${{item.symbol ? ` | ${{item.symbol}}` : ""}}</div>
+          <div class="source-kv">${{item.symbol || "--"}}${{item.parent_board ? ` | 板块：${{item.parent_board}}` : ""}}</div>
           <div class="source-kv">昨日涨幅：${{formatPct(item.previous_change_pct)}} | 今日涨幅：${{item.current_change_pct == null ? "--" : formatPct(item.current_change_pct)}}</div>
           <div class="source-kv">分值对比：${{Number(item.previous_score || 0).toFixed(1)}} → ${{item.current_score == null ? "--" : Number(item.current_score || 0).toFixed(1)}}</div>
           <div class="muted">${{item.summary || ""}}</div>
         </article>
       `).join("") || `<div class="muted">当前还没有可展示的跨日追踪记录。</div>`;
+
+      const multiday = (tracking.multiday && Array.isArray(tracking.multiday.items)) ? tracking.multiday.items : [];
+      if (elements.multidayGrid) {{
+        elements.multidayGrid.innerHTML = multiday.length ? multiday.map((it) => `
+          <div class="multiday-row">
+            <div>
+              <div class="md-name">${{it.name}} <span class="md-sub">${{it.symbol}}</span></div>
+              <div class="md-sub">${{it.parent_board || "--"}} | 首次追踪 ${{it.first_date}}</div>
+            </div>
+            <div class="multiday-days">
+              ${{(it.daily || []).map((d) => `<div class="md-day"><div class="md-d">${{d.date}}</div><div class="${{valueClass(d.pct)}}">${{formatPct(d.pct)}}</div></div>`).join("") || `<span class="md-sub">暂无日线数据</span>`}}
+            </div>
+            <div class="md-cum ${{valueClass(it.cum)}}">${{formatPct(it.cum)}}<div class="md-sub">${{(tracking.multiday.days || 5)}}日累计</div></div>
+            <div><span class="level-badge ${{it.verdict === "持续走强" ? "level-main" : (it.verdict === "明显走弱" ? "level-noise" : "level-watch")}}">${{it.verdict}}</span></div>
+          </div>
+        `).join("") : `<div class="muted">还没有可验证的个股记录(需先在盘中/盘后产生个股追踪)。</div>`;
+      }}
+
+      const mj = tracking.multiday_judgment || {{}};
+      if (elements.multidayJudgeResult && mj.available && mj.text) {{
+        elements.multidayJudgeResult.style.display = "";
+        const mjSavedTime = String(mj.generated_at || "").replace("T", " ").slice(0, 16);
+        elements.multidayJudgeResult.innerHTML = `<div class="jc-time">研判时间：${{mjSavedTime || "--"}}</div><div class="jc-text">${{mj.text}}</div>`;
+        if (elements.multidayJudgeFeedback) {{
+          elements.multidayJudgeFeedback.textContent = `上次研判个股：${{(mj.names || []).join("、")}} | ${{mj.generated_at}}`;
+          elements.multidayJudgeFeedback.className = "feedback";
+        }}
+      }}
 
       const workflow = Array.isArray(payload.workflow) ? payload.workflow : [];
       elements.reviewWorkflow.innerHTML = workflow.map((item) => `<li>${{item}}</li>`).join("");
@@ -4228,7 +5901,7 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
             <p class="source-name">${{item.source_name || "官方来源"}}</p>
             <span class="level-badge level-watch">${{item.category || "线索"}}</span>
           </div>
-          <div class="clamp-3"><strong>${{item.title || ""}}</strong></div>
+          <div class="clamp-3">${{item.url ? `<a class="news-link" href="${{item.url}}" target="_blank" rel="noopener"><strong>${{item.title || ""}}</strong> ↗</a>` : `<strong>${{item.title || ""}}</strong>`}}</div>
           <div class="muted clamp-2">${{item.snippet || ""}}</div>
           <div class="tags">${{(item.matched_keywords || []).map((keyword) => `<span class="tag">${{keyword}}</span>`).join("")}}</div>
         </article>
@@ -4245,16 +5918,44 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       elements.trackingGrid.innerHTML = trackingEntries.map((item) => `
         <article class="source-card compact">
           <div class="source-title">
-            <p class="source-name">${{item.name || "待确认"}}</p>
+            <p class="source-name">${{item.name || "待确认"}}${{item.parent_board ? ` <span class="tag">${{item.parent_board}}</span>` : ""}}</p>
             <span class="level-badge ${{item.status === "延续增强" ? "level-main" : item.status === "次日转弱" || item.status === "冲高失效" ? "level-noise" : "level-watch"}}">${{item.status || "待跟踪"}}</span>
           </div>
-          <div class="source-kv">类型：${{item.item_type === "board" ? "板块" : "个股"}}${{item.symbol ? ` | ${{item.symbol}}` : ""}}</div>
+          <div class="source-kv">${{item.symbol || "--"}}${{item.parent_board ? ` | 板块：${{item.parent_board}}` : ""}}</div>
           <div class="source-kv">昨日涨幅：${{formatPct(item.previous_change_pct)}} | 今日涨幅：${{item.current_change_pct == null ? "--" : formatPct(item.current_change_pct)}}</div>
           <div class="source-kv">分值对比：${{Number(item.previous_score || 0).toFixed(1)}} → ${{item.current_score == null ? "--" : Number(item.current_score || 0).toFixed(1)}}</div>
           <div class="muted clamp-2">${{item.summary || ""}}</div>
           <div class="tags">${{(item.tags || []).slice(0, 3).map((tag) => `<span class="tag">${{tag}}</span>`).join("")}}</div>
         </article>
       `).join("") || `<div class="muted">当前还没有可展示的跨日追踪记录。</div>`;
+
+      const multiday = (tracking.multiday && Array.isArray(tracking.multiday.items)) ? tracking.multiday.items : [];
+      if (elements.multidayGrid) {{
+        elements.multidayGrid.innerHTML = multiday.length ? multiday.map((it) => `
+          <div class="multiday-row">
+            <div>
+              <div class="md-name">${{it.name}} <span class="md-sub">${{it.symbol}}</span></div>
+              <div class="md-sub">${{it.parent_board || "--"}} | 首次追踪 ${{it.first_date}}</div>
+            </div>
+            <div class="multiday-days">
+              ${{(it.daily || []).map((d) => `<div class="md-day"><div class="md-d">${{d.date}}</div><div class="${{valueClass(d.pct)}}">${{formatPct(d.pct)}}</div></div>`).join("") || `<span class="md-sub">暂无日线数据</span>`}}
+            </div>
+            <div class="md-cum ${{valueClass(it.cum)}}">${{formatPct(it.cum)}}<div class="md-sub">${{(tracking.multiday.days || 5)}}日累计</div></div>
+            <div><span class="level-badge ${{it.verdict === "持续走强" ? "level-main" : (it.verdict === "明显走弱" ? "level-noise" : "level-watch")}}">${{it.verdict}}</span></div>
+          </div>
+        `).join("") : `<div class="muted">还没有可验证的个股记录(需先在盘中/盘后产生个股追踪)。</div>`;
+      }}
+
+      const mj = tracking.multiday_judgment || {{}};
+      if (elements.multidayJudgeResult && mj.available && mj.text) {{
+        elements.multidayJudgeResult.style.display = "";
+        const mjSavedTime = String(mj.generated_at || "").replace("T", " ").slice(0, 16);
+        elements.multidayJudgeResult.innerHTML = `<div class="jc-time">研判时间：${{mjSavedTime || "--"}}</div><div class="jc-text">${{mj.text}}</div>`;
+        if (elements.multidayJudgeFeedback) {{
+          elements.multidayJudgeFeedback.textContent = `上次研判个股：${{(mj.names || []).join("、")}} | ${{mj.generated_at}}`;
+          elements.multidayJudgeFeedback.className = "feedback";
+        }}
+      }}
 
       const workflow = Array.isArray(payload.workflow) ? payload.workflow : [];
       elements.reviewWorkflow.innerHTML = workflow.map((item) => `<li>${{item}}</li>`).join("");
@@ -4304,13 +6005,15 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       const capital = history.capital || {{}};
       const structure = history.structure || {{}};
       const boards = history.boards || {{}};
+      const fundamental = history.fundamental || {{}};
+      const technical = history.technical || {{}};
       const score = stock.score || {{}};
       const code = cleanStockCode(stock.symbol);
       const marketLabel = stockMarketLabel(stock.symbol);
       const stockMeta = marketLabel ? `${{marketLabel}} ${{code}}` : code;
       const boolLabel = (value, positive = "是", negative = "否") => value ? positive : negative;
       const boardNames = Array.isArray(boards.names) ? boards.names : [];
-      const visibleContextCards = isDetail ? ["trend", "capital", "structure", "boards"] : ["trend", "capital"];
+      const visibleContextCards = isDetail ? ["trend", "capital", "technical", "fundamental", "structure", "boards"] : ["trend", "capital", "technical", "fundamental"];
       elements.stockResult.innerHTML = `
         <article class="stock-card stock-review-card">
           <div class="board-head">
@@ -4410,6 +6113,38 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
                 </div>
               </article>
               ` : ""}}
+              ${{visibleContextCards.includes("fundamental") ? `
+              <article class="stock-context-card">
+                <div class="stock-context-head">
+                  <div class="stock-context-title">季报基本面</div>
+                  <span class="stock-context-pill">${{fundamental.ready ? (fundamental.label || "已获取") : "暂无季报"}}</span>
+                </div>
+                ${{fundamental.ready ? `
+                <div class="stock-context-kv">
+                  <div><div class="stock-context-k">净利同比</div><div class="stock-context-v ${{valueClass(fundamental.net_profit_yoy)}}">${{formatPct(fundamental.net_profit_yoy)}}</div></div>
+                  <div><div class="stock-context-k">营收同比</div><div class="stock-context-v ${{valueClass(fundamental.revenue_yoy)}}">${{formatPct(fundamental.revenue_yoy)}}</div></div>
+                  <div><div class="stock-context-k">ROE</div><div class="stock-context-v">${{formatPct(fundamental.roe)}}</div></div>
+                  <div><div class="stock-context-k">报告期</div><div class="stock-context-v">${{fundamental.report_period || "--"}}</div></div>
+                </div>
+                ` : `<div class="stock-context-v muted">未取到季报数据(可能停牌/次新/数据源暂不可用),本次以实时+多日技术面为主。</div>`}}
+              </article>
+              ` : ""}}
+              ${{visibleContextCards.includes("technical") ? `
+              <article class="stock-context-card">
+                <div class="stock-context-head">
+                  <div class="stock-context-title">技术信号(日线)</div>
+                  <span class="stock-context-pill">${{technical.ready ? ((technical.signals && technical.signals.length) ? technical.signals.join("、") : "暂无明确信号") : "数据不足"}}</span>
+                </div>
+                ${{technical.ready ? `
+                <div class="stock-context-kv">
+                  <div><div class="stock-context-k">KDJ(K/D/J)</div><div class="stock-context-v">${{technical.kdj_k}}/${{technical.kdj_d}}/${{technical.kdj_j}}${{technical.kdj_golden_cross ? ` <span style="color:var(--good)">金叉</span>` : ""}}</div></div>
+                  <div><div class="stock-context-k">MACD</div><div class="stock-context-v">${{technical.macd_above_zero ? "水上" : "水下"}}${{technical.macd_golden_cross ? ` <span style="color:var(--good)">金叉</span>` : ""}}</div></div>
+                  <div><div class="stock-context-k">低位放量</div><div class="stock-context-v">${{technical.low_position_volume ? `<span style="color:var(--good)">是</span>` : "否"}}</div></div>
+                  <div><div class="stock-context-k">趋势反转</div><div class="stock-context-v">${{technical.trend_reversal ? `<span style="color:var(--accent-2)">迹象</span>` : "无"}}</div></div>
+                </div>
+                ` : `<div class="stock-context-v muted">日线数据不足以计算 KDJ/MACD(次新/停牌)。</div>`}}
+              </article>
+              ` : ""}}
             </div>
           </div>
           ${{!isDetail ? `<div class="score-meta">当前为摘要模式，重点先看走势与资金连续性；切到“详细”可查看量价结构和板块联动。</div>` : ""}}
@@ -4481,6 +6216,7 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       const data = await response.json();
       state.dashboardData = data;
       renderAiMeta(data.ai || null);
+      renderScheduledAi(data);
       const aiText = data.ai?.enabled
         ? `AI：已启用 ${{data.ai.provider || ""}}`.trim()
         : (data.ai?.configured ? "AI：已配置未启用" : "AI：未接通");
@@ -4488,6 +6224,7 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       renderMarketStrip(data);
       renderStats(data);
       renderIntradayNews(data);
+      renderReviewNews(data);
       renderStrongBoards(data);
       renderWeeklyRhythm(data);
       renderTradePools(data);
@@ -4495,13 +6232,22 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       await refreshWatchBoards();
       renderIntradayBoards(data.intraday_boards || []);
       renderBoards(data.boards || []);
-      renderAlerts(data.alerts || []);
+      renderIntradayWatch();
+      // 自选股：本地清单为空但服务端有(换机/重启)，则采用服务端清单。
+      if ((!state.watchStocks || !state.watchStocks.length) && Array.isArray(data.watch_stocks) && data.watch_stocks.length) {{
+        state.watchStocks = data.watch_stocks.slice(0, 30);
+        try {{ localStorage.setItem(watchStockKey, JSON.stringify(state.watchStocks)); }} catch (e) {{}}
+      }}
+      renderWatchStocks(data.watch_stock_judgment);
       renderReviewSources();
       renderTdxPreview();
       renderPolicyResult();
       renderStockResult();
     }}
 
+    loadWatchStocks();
+    // 本地有自选股但服务端可能为空(换机/刚重启)，开机推一次同步，让行情/研判用真实名字。
+    if (state.watchStocks && state.watchStocks.length) {{ saveWatchStocks(); }}
     loadWatchlist();
     loadReviewSources();
     renderAnalysisModeButtons();
@@ -4532,6 +6278,8 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
       }}
     }});
     elements.saveAiBtn.addEventListener("click", applyAiMode);
+    if (elements.aiJudgmentToggle) elements.aiJudgmentToggle.addEventListener("change", toggleAiJudgment);
+    if (elements.multidayJudgeBtn) elements.multidayJudgeBtn.addEventListener("click", runMultidayJudge);
     elements.refreshBtn.addEventListener("click", refresh);
     elements.sectorType.addEventListener("change", refresh);
     elements.topN.addEventListener("change", refresh);
@@ -4558,6 +6306,48 @@ def build_dashboard_html(default_sector_type: str = "industry", default_top_n: i
         addCustomWatch();
       }}
     }});
+    if (elements.intradayAddWatchBtn) {{
+      elements.intradayAddWatchBtn.addEventListener("click", addIntradayWatch);
+    }}
+    if (elements.intradayWatchInput) {{
+      elements.intradayWatchInput.addEventListener("keydown", (event) => {{
+        if (event.key === "Enter") {{
+          event.preventDefault();
+          addIntradayWatch();
+        }}
+      }});
+      elements.intradayWatchInput.addEventListener("focus", () => showBoardPopover());
+      elements.intradayWatchInput.addEventListener("input", () => renderBoardPopover());
+      elements.intradayWatchInput.addEventListener("blur", () => {{
+        // 延迟隐藏，给标签点击留出时间
+        setTimeout(() => {{ if (elements.intradayBoardPopover) elements.intradayBoardPopover.style.display = "none"; }}, 200);
+      }});
+    }}
+    if (elements.watchStockAddBtn) {{
+      elements.watchStockAddBtn.addEventListener("click", addWatchStock);
+    }}
+    if (elements.watchStockInput) {{
+      elements.watchStockInput.addEventListener("keydown", (event) => {{
+        if (event.key === "Enter") {{ event.preventDefault(); addWatchStock(); }}
+      }});
+    }}
+    if (elements.watchStockJudgeBtn) {{
+      elements.watchStockJudgeBtn.addEventListener("click", runWatchStockJudge);
+    }}
+    const resetJudgmentsBtn = document.getElementById("reset-judgments-btn");
+    if (resetJudgmentsBtn) {{
+      resetJudgmentsBtn.addEventListener("click", async () => {{
+        const fb = document.getElementById("reset-judgments-feedback");
+        if (fb) fb.textContent = "已清空今日研判，刷新中…后续窗口将用实时数据依次重跑";
+        try {{
+          await fetch("/api/reset-judgments", {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: "{{}}" }});
+          await refresh();
+          if (fb) fb.textContent = "已清空，已过点的窗口会在随后几次自动刷新里陆续重跑(每次约1个)。";
+        }} catch (error) {{
+          if (fb) fb.textContent = "重置失败：" + (error.message || "");
+        }}
+      }});
+    }}
     elements.tdxInput.addEventListener("keydown", (event) => {{
       if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {{
         event.preventDefault();
@@ -4586,17 +6376,42 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         service: DashboardService,
         default_sector_type: str = "industry",
         default_top_n: int = 8,
+        auth_password: str = "",
     ) -> None:
         self.service = service
         self.default_sector_type = default_sector_type
         self.default_top_n = default_top_n
+        # 设置后,所有请求需 Basic Auth 通过(任意用户名 + 该密码)。公网暴露时必须设。
+        self.auth_password = str(auth_password or "")
         super().__init__(server_address, DashboardRequestHandler)
 
 
 class DashboardRequestHandler(BaseHTTPRequestHandler):
     server: DashboardHTTPServer
 
+    def _check_auth(self) -> bool:
+        password = getattr(self.server, "auth_password", "")
+        if not password:
+            return True  # 未设密码=本机使用,不鉴权
+        header = self.headers.get("Authorization", "")
+        if header.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(header[6:]).decode("utf-8", errors="ignore")
+                _, _, supplied = decoded.partition(":")
+                if supplied == password:
+                    return True
+            except Exception:
+                pass
+        self.send_response(HTTPStatus.UNAUTHORIZED)
+        self.send_header("WWW-Authenticate", 'Basic realm="A-Share Monitor"')
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write("需要访问密码 (Authentication required)".encode("utf-8"))
+        return False
+
     def do_GET(self) -> None:  # noqa: N802
+        if not self._check_auth():
+            return
         parsed = urlparse(self.path)
         if parsed.path in ("", "/"):
             self._write_html(
@@ -4652,9 +6467,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/review-sources":
             self._write_json(self.server.service.get_review_sources())
             return
+        if parsed.path == "/api/board-names":
+            params = parse_qs(parsed.query)
+            sector = params.get("sector_type", ["industry"])[0]
+            self._write_json(self.server.service.get_board_names(sector))
+            return
         self._write_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._check_auth():
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/api/ai-mode":
             try:
@@ -4672,6 +6494,47 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
+            self._write_json(result)
+            return
+        if parsed.path == "/api/ai-judgment":
+            try:
+                payload = self._read_json_body()
+                result = self.server.service.set_ai_judgment(bool(payload.get("enabled", False)))
+            except ValueError as exc:
+                self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._write_json(result)
+            return
+        if parsed.path == "/api/multiday-judgment":
+            try:
+                result = self.server.service.judge_multiday(start=True)
+            except Exception as exc:  # noqa: BLE001 - 兜底:任何错误都返回可读 JSON,避免前端 failed to fetch
+                result = {"ok": False, "status": "error", "error": f"研判服务异常: {exc}"}
+            self._write_json(result)
+            return
+        if parsed.path == "/api/watch-stocks":
+            try:
+                payload = self._read_json_body()
+            except ValueError as exc:
+                self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            stocks = payload.get("stocks") or []
+            if not isinstance(stocks, list):
+                stocks = []
+            self._write_json(self.server.service.set_watch_stocks([str(x) for x in stocks]))
+            return
+        if parsed.path == "/api/reset-judgments":
+            try:
+                result = self.server.service.reset_today_judgments()
+            except Exception as exc:  # noqa: BLE001
+                result = {"error": f"重置失败: {exc}"}
+            self._write_json(result)
+            return
+        if parsed.path == "/api/watch-stock-judgment":
+            try:
+                result = self.server.service.judge_watch_stocks(start=True)
+            except Exception as exc:  # noqa: BLE001
+                result = {"ok": False, "status": "error", "error": f"研判服务异常: {exc}"}
             self._write_json(result)
             return
         if parsed.path == "/api/policy":
@@ -4701,6 +6564,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         body = html_text.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        # 禁止缓存：避免浏览器把旧版本页面(可能含已修复的报错)一直缓存，刷新拿不到新页面。
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

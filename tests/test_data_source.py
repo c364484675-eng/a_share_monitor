@@ -11,7 +11,14 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from as_monitor.data_source import AKShareDataSource, DataSourceError, LiveSnapshotService, TencentFinanceDataSource
+from as_monitor.data_source import (
+    AKShareDataSource,
+    DataSourceError,
+    LiveSnapshotService,
+    SinaFinanceDataSource,
+    TencentFinanceDataSource,
+)
+from as_monitor.models import MarketContext
 
 
 class FakeTencentFinanceDataSource(TencentFinanceDataSource):
@@ -89,6 +96,57 @@ class LiveSnapshotServiceTests(unittest.TestCase):
         self.assertEqual(snapshot.name, "北方华创")
         self.assertAlmostEqual(snapshot.pct_change, 7.41, places=2)
         self.assertGreater(snapshot.main_net_inflow_amount, 0)
+
+
+class FakeSinaFinanceDataSource(SinaFinanceDataSource):
+    """离线新浪源：注入伪 class 表 + 伪 getHQNodeData，不联网。"""
+
+    def _fetch_text(self, url: str) -> str:
+        if "newFLJK" in url:
+            return (
+                'var S_Finance_bankuai_class = {'
+                '"gn_aaa":"gn_aaa,测试概念A,10,30.0,1.0,5.5,1000,800000000,sz000001,9.97,12.0,1.0,龙头A",'
+                '"gn_bbb":"gn_bbb,测试概念B,8,20.0,1.0,2.0,500,300000000,sz000002,3.0,8.0,0.2,龙头B",'
+                '"hy_zzz":"hy_zzz,不该出现的行业,5,1.0,1.0,1.0,1,1,sz000009,1.0,1.0,1.0,X"}'
+            )
+        if "getHQNodeData" in url and "node=gn_aaa" in url:
+            return (
+                '[{"symbol":"sz000001","code":"000001","name":"龙头A","changepercent":9.97,'
+                '"turnoverratio":5.0,"amount":669690566},'
+                '{"symbol":"sz000003","code":"000003","name":"成员C","changepercent":2.5,'
+                '"turnoverratio":3.0,"amount":100000000}]'
+            )
+        return "[]"
+
+    def fetch_market_context(self) -> MarketContext:  # 避免联网取大盘
+        return MarketContext()
+
+
+class SinaFinanceDataSourceTests(unittest.TestCase):
+    def test_flow_rank_parses_concepts_only_sorted_by_change(self) -> None:
+        items = FakeSinaFinanceDataSource().fetch_board_flow_rank(count=10)
+        names = [item.name for item in items]
+        self.assertEqual(names, ["测试概念A", "测试概念B"])  # 行业前缀被过滤；按涨幅降序
+        self.assertEqual(items[0].board_type, "concept")
+        self.assertAlmostEqual(items[0].pct_change, 5.5)
+        self.assertEqual(items[0].raw["node"], "gn_aaa")
+        self.assertEqual(items[0].raw["leader_name"], "龙头A")
+
+    def test_constituents_remap_to_chinese_keys(self) -> None:
+        rows = FakeSinaFinanceDataSource().fetch_board_constituents("测试概念A", "concept")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["名称"], "龙头A")  # 按涨跌幅降序
+        self.assertEqual(rows[0]["代码"], "000001")
+        self.assertAlmostEqual(rows[0]["涨跌幅"], 9.97)
+        self.assertIn("成交额", rows[0])
+
+    def test_live_service_builds_snapshot_with_real_limit_up(self) -> None:
+        service = LiveSnapshotService(FakeSinaFinanceDataSource())
+        snapshots, _ = service.fetch_top_board_snapshots(sector_type="概念板块", top_n=1)
+        self.assertEqual(snapshots[0].name, "测试概念A")
+        self.assertEqual(snapshots[0].category, "concept")
+        self.assertEqual(snapshots[0].limit_up_count, 1)  # 龙头A 9.97% 计为涨停
+        self.assertEqual(snapshots[0].leading_stocks[0].name, "龙头A")
 
 
 class FakeAKShareModule:

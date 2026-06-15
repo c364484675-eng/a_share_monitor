@@ -14,9 +14,13 @@ class TrackingJournalStore:
         path: str | Path | None = None,
         *,
         max_records: int = 1500,
+        persist: bool = True,
     ) -> None:
         self.path = Path(path) if path else (Path(__file__).resolve().parents[2] / "data_cache" / "tracking_journal.json")
         self.max_records = max(100, int(max_records))
+        # persist=False keeps the journal purely in-memory — used by tests so
+        # sample/fake runs never write into the real data_cache journal file.
+        self.persist = persist
         self._loaded = False
         self._records: list[dict[str, Any]] = []
 
@@ -112,6 +116,8 @@ class TrackingJournalStore:
         if self._loaded:
             return
         self._loaded = True
+        if not self.persist:
+            return
         try:
             if self.path.exists():
                 payload = json.loads(self.path.read_text(encoding="utf-8"))
@@ -125,6 +131,8 @@ class TrackingJournalStore:
             self._records = []
 
     def _save(self) -> None:
+        if not self.persist:
+            return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(

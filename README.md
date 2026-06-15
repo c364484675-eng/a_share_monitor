@@ -23,13 +23,13 @@
 ## 先跑起来
 
 ```powershell
-C:\Users\EDY\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe run_demo.py
+python run_demo.py
 ```
 
 运行测试：
 
 ```powershell
-C:\Users\EDY\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe -m unittest discover -s tests -v
+python -m unittest discover -s tests -v
 ```
 
 ## 实时数据
@@ -42,7 +42,7 @@ C:\Users\EDY\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\pyt
 直接运行：
 
 ```powershell
-C:\Users\EDY\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe run_live_demo.py --sector-type industry --top 5
+python run_live_demo.py --sector-type industry --top 5
 ```
 
 可选参数：
@@ -59,7 +59,7 @@ C:\Users\EDY\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\pyt
 ## 网页监控台
 
 ```powershell
-C:\Users\EDY\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe run_dashboard.py --sector-type industry --top 8
+python run_dashboard.py --sector-type industry --top 8
 ```
 
 或者直接双击：
@@ -132,5 +132,5 @@ $env:DEEPSEEK_MODEL="deepseek-v4-flash"
 然后再启动 dashboard：
 
 ```powershell
-C:\Users\EDY\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe run_dashboard.py --sector-type industry --top 8
+python run_dashboard.py --sector-type industry --top 8
 ```

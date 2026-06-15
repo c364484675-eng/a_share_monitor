@@ -126,6 +126,25 @@ class StockSnapshot:
     related_board_score: float = 0.0
     history_source: str = ""
     history_ready: bool = False
+    net_profit_yoy: float = 0.0
+    revenue_yoy: float = 0.0
+    roe: float = 0.0
+    report_period: str = ""
+    fundamental_ready: bool = False
+    fundamental_label: str = "待确认"
+    # 技术指标信号(由日线 K 线计算)
+    tech_ready: bool = False
+    kdj_k: float = 0.0
+    kdj_d: float = 0.0
+    kdj_j: float = 0.0
+    kdj_golden_cross: bool = False
+    macd_dif: float = 0.0
+    macd_dea: float = 0.0
+    macd_golden_cross: bool = False
+    macd_above_zero: bool = False
+    low_position_volume: bool = False
+    trend_reversal: bool = False
+    tech_signals: List[str] = field(default_factory=list)
 
     @property
     def price_position(self) -> float:

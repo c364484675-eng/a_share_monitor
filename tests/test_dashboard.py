@@ -62,6 +62,17 @@ class FakeErrorAIClient(FakeAIClient):
 
 
 class SampleDashboardService(DashboardService):
+    def __init__(self, **kwargs):
+        # Default to an in-memory journal so sample test runs never write into
+        # the real data_cache/tracking_journal.json (which would pollute the
+        # next-day tracking comparison with fake data).
+        kwargs.setdefault("journal_store", TrackingJournalStore(persist=False))
+        super().__init__(**kwargs)
+
+    def _build_multiday_tracking(self, days: int = 5, max_items: int = 6, cache_ttl: float = 600.0):
+        # 测试里跳过 baostock 网络拉取，保持单测快速、确定。
+        return {"available": False, "days": days, "items": []}
+
     def fetch_snapshots(self, sector_type: str, top_n: int, fallback_sample: bool):
         category = "concept" if sector_type == "concept" else "industry"
         snapshots = [item for item in demo_board_snapshots() if item.category == category]
@@ -181,7 +192,20 @@ class DashboardServiceTests(unittest.TestCase):
         self.assertFalse(disabled_meta["enabled"])
 
     def test_ai_mode_requires_key_when_client_not_configured(self) -> None:
-        service = SampleDashboardService()
+        # 显式注入"未配置"的客户端，避免受本地 data_cache/ai_config.json(可能已存真实 Key)影响。
+        class _UnconfiguredAIClient:
+            model = "deepseek-v4-flash"
+
+            def is_configured(self) -> bool:
+                return False
+
+            def provider_label(self) -> str:
+                return "OpenAI-compatible"
+
+            def update_config(self, **kwargs) -> None:
+                return None
+
+        service = SampleDashboardService(ai_client=_UnconfiguredAIClient())
 
         with self.assertRaises(ValueError):
             service.set_ai_mode(enabled=True)
@@ -275,11 +299,13 @@ class DashboardServiceTests(unittest.TestCase):
             store.upsert(
                 {
                     "date": "2026-06-09",
-                    "created_at": "2026-06-09T14:30:00",
-                    "item_type": "board",
-                    "source": "review_board",
-                    "stage": "盘后复盘",
-                    "name": "半导体",
+                    "created_at": "2026-06-09T15:05:00",
+                    "item_type": "stock",
+                    "source": "close_candidate",
+                    "stage": "收盘推荐",
+                    "name": "北方华创",
+                    "symbol": "sz002371",
+                    "parent_board": "半导体",
                     "change_pct": 2.3,
                     "score": 78.0,
                     "summary": "昨日确认强势。",
@@ -289,11 +315,13 @@ class DashboardServiceTests(unittest.TestCase):
             store.upsert(
                 {
                     "date": "2026-06-10",
-                    "created_at": "2026-06-10T10:10:00",
-                    "item_type": "board",
-                    "source": "intraday_board",
-                    "stage": "盘中确认",
-                    "name": "半导体",
+                    "created_at": "2026-06-10T15:05:00",
+                    "item_type": "stock",
+                    "source": "close_candidate",
+                    "stage": "收盘推荐",
+                    "name": "北方华创",
+                    "symbol": "sz002371",
+                    "parent_board": "半导体",
                     "change_pct": 3.1,
                     "score": 82.0,
                     "summary": "今日继续走强。",
@@ -307,7 +335,8 @@ class DashboardServiceTests(unittest.TestCase):
             self.assertIn("tracking_review", payload)
             self.assertTrue(payload["tracking_review"]["entries"])
             first_entry = payload["tracking_review"]["entries"][0]
-            self.assertEqual(first_entry["name"], "半导体")
+            self.assertEqual(first_entry["name"], "北方华创")
+            self.assertEqual(first_entry["parent_board"], "半导体")
             self.assertEqual(first_entry["status"], "延续增强")
 
 

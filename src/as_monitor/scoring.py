@@ -297,7 +297,20 @@ class StockScoringEngine:
         if snapshot.price_above_ma10:
             structure_bonus += 1.3
         open_bonus = 1.5 if snapshot.price >= snapshot.open_price > 0 else 0.0
-        return min(25, pct_score + intraday_position + history_trend + structure_bonus + open_bonus)
+        # 技术指标加分(仅在算到日线指标时生效,不影响纯实时快照)
+        tech_bonus = 0.0
+        if snapshot.tech_ready:
+            if snapshot.kdj_golden_cross:
+                tech_bonus += 1.0
+            if snapshot.macd_golden_cross:
+                tech_bonus += 1.0
+            if snapshot.macd_above_zero:
+                tech_bonus += 0.5
+            if snapshot.low_position_volume:
+                tech_bonus += 1.5
+            if snapshot.trend_reversal:
+                tech_bonus += 1.5
+        return min(25, pct_score + intraday_position + history_trend + structure_bonus + open_bonus + tech_bonus)
 
     def _score_capital_strength(self, snapshot: StockSnapshot) -> float:
         inflow_amount_score = _clamp(snapshot.main_net_inflow_amount / 8_0000_0000 * 13, 0, 13)
@@ -333,7 +346,20 @@ class StockScoringEngine:
             structure_score += 2.0
         if snapshot.related_board_score > 0:
             structure_score += _clamp(snapshot.related_board_score / 100 * 2, 0, 2)
-        return min(15, cap_score + valuation_score + structure_score)
+        # 季报基本面加分(仅当拉到真实财务数据时生效，否则不影响纯实时快照评分)
+        fundamental_score = 0.0
+        if snapshot.fundamental_ready:
+            if snapshot.net_profit_yoy >= 30:
+                fundamental_score += 3.0
+            elif snapshot.net_profit_yoy >= 10:
+                fundamental_score += 2.0
+            elif snapshot.net_profit_yoy >= 0:
+                fundamental_score += 1.0
+            elif snapshot.net_profit_yoy <= -20:
+                fundamental_score -= 2.0
+            if snapshot.roe >= 15:
+                fundamental_score += 1.0
+        return min(15, cap_score + valuation_score + structure_score + fundamental_score)
 
     def _score_risk_penalty(self, snapshot: StockSnapshot, market: MarketContext) -> float:
         penalty = 0.0
@@ -374,6 +400,10 @@ class StockScoringEngine:
             tags.append("资金待确认")
         if snapshot.capital_continuity_label and snapshot.capital_continuity_label != "待确认":
             tags.append(snapshot.capital_continuity_label)
+        if snapshot.fundamental_ready and snapshot.fundamental_label not in {"待确认", ""}:
+            tags.append(snapshot.fundamental_label)
+        for signal in (snapshot.tech_signals or [])[:2]:
+            tags.append(signal)
         if snapshot.pct_change >= 5:
             tags.append("日内走强")
         elif snapshot.pct_change > 0:

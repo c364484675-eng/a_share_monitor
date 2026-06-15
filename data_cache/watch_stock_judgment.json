@@ -1,0 +1,44 @@
+{
+  "ok": true,
+  "results": [
+    {
+      "query": "西藏矿业",
+      "symbol": "sz000762",
+      "name": "西藏矿业",
+      "price": 30.56,
+      "pct_change": -0.46,
+      "action": "继续观察",
+      "reason": "短期反弹但中期走弱，ROE低"
+    },
+    {
+      "query": "江西铜业",
+      "symbol": "sh600362",
+      "name": "江西铜业",
+      "price": 47.36,
+      "pct_change": 10.01,
+      "action": "继续观察",
+      "reason": "低位放量但日线仍弱，涨幅大"
+    },
+    {
+      "query": "江特电机",
+      "symbol": "sz002176",
+      "name": "江特电机",
+      "price": 11.36,
+      "pct_change": 0.98,
+      "action": "减仓",
+      "reason": "业绩极差且周线趋势恶化"
+    },
+    {
+      "query": "000582",
+      "symbol": "sz000582",
+      "name": "北部湾港",
+      "price": 11.66,
+      "pct_change": 3.83,
+      "action": "继续观察",
+      "reason": "多周期走弱，基本面平庸"
+    }
+  ],
+  "count": 4,
+  "date": "2026-06-15",
+  "generated_at": "2026-06-15T15:15:23"
+}

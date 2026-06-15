@@ -331,6 +331,7 @@ class TencentFinanceDataSource:
             history_sources.append("BaoStock日线" if "bao" in self.history_source.__class__.__name__.lower() else "AKShare日线")
             closes = [_to_float(_pick_first(row, "收盘", "close")) for row in hist_rows]
             highs = [_to_float(_pick_first(row, "最高", "high")) for row in hist_rows]
+            lows = [_to_float(_pick_first(row, "最低", "low")) for row in hist_rows]
             volumes = [_to_float(_pick_first(row, "成交量", "volume")) for row in hist_rows]
             pct_changes = [_to_float(_pick_first(row, "涨跌幅", "pct_change")) for row in hist_rows]
 
@@ -350,6 +351,7 @@ class TencentFinanceDataSource:
                 "breakout_10d_high": self._is_breakout(latest_close, highs, 10),
                 "history_ready": len(hist_rows) >= 10,
             }
+            payload.update(_compute_technicals(closes, highs, lows, volumes))
         else:
             payload = {
                 "recent_5d_change": fallback["recent_5d_change"],
@@ -387,7 +389,43 @@ class TencentFinanceDataSource:
         payload["history_source"] = " + ".join(history_sources) if history_sources else fallback["history_source"]
         if fund_rows:
             payload["history_ready"] = bool(payload["history_ready"])
+
+        fundamentals = self._fetch_stock_fundamentals_safe(symbol)
+        if fundamentals:
+            payload.update(fundamentals)
+
         return self._set_ttl_cache(self._stock_history_cache, symbol, {**fallback, **payload})
+
+    def _fetch_stock_fundamentals_safe(self, symbol: str) -> dict[str, Any]:
+        source = self.history_source
+        if source is None or not hasattr(source, "fetch_stock_fundamentals"):
+            return {}
+        plain_code = self._plain_stock_code(symbol)
+        if not plain_code:
+            return {}
+        try:
+            data = source.fetch_stock_fundamentals(symbol, plain_code)
+        except Exception:
+            return {}
+        if not data or not data.get("fundamental_ready"):
+            return {}
+        data["fundamental_label"] = self._label_fundamental(
+            _to_float(data.get("net_profit_yoy")), _to_float(data.get("roe")), True
+        )
+        return data
+
+    def _label_fundamental(self, net_profit_yoy: float, roe: float, ready: bool) -> str:
+        if not ready:
+            return "待确认"
+        if net_profit_yoy >= 30:
+            return "业绩高增"
+        if net_profit_yoy >= 10:
+            return "业绩稳增"
+        if net_profit_yoy >= 0:
+            return "业绩平稳"
+        if net_profit_yoy >= -20:
+            return "业绩下滑"
+        return "业绩大幅下滑"
 
     def _safe_related_board_context(self, symbol: str) -> dict[str, Any]:
         """Best-effort related-board lookup that never raises.
@@ -687,12 +725,35 @@ class TencentFinanceDataSource:
         except (urllib.error.HTTPError, urllib.error.URLError) as exc:
             raise DataSourceError(f"Failed to search stock: {exc}") from exc
 
+    @staticmethod
+    def _decode_unicode_escapes(text: str) -> str:
+        r"""把腾讯搜索返回里的 ``\uXXXX`` 字面转义解码回中文；不影响已是中文的部分。"""
+        if "\\u" not in text:
+            return text
+        out: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            if text[i] == "\\" and i + 6 <= n and text[i + 1] == "u":
+                hexs = text[i + 2 : i + 6]
+                try:
+                    out.append(chr(int(hexs, 16)))
+                    i += 6
+                    continue
+                except ValueError:
+                    pass
+            out.append(text[i])
+            i += 1
+        return "".join(out)
+
     def _parse_search_candidates(self, payload: str) -> list[dict[str, str]]:
         if '"' not in payload:
             return []
         raw = payload.split('"', 1)[1].rsplit('"', 1)[0]
         if not raw:
             return []
+        # 搜索接口名字常为 \uXXXX 转义，先解码回中文，否则取到的"名字"是字面 \u 字符。
+        raw = self._decode_unicode_escapes(raw)
         candidates: list[dict[str, str]] = []
         for chunk in raw.split("^"):
             parts = [part.strip() for part in chunk.split("~")]
@@ -846,6 +907,109 @@ class BaoStockDataSource:
         self.clock_fn = clock_fn or time.monotonic
         self._last_request_at = 0.0
         self._logged_in = False
+
+    def fetch_stock_fundamentals(self, symbol: str, plain_code: str) -> dict[str, Any]:
+        """拉取最新一期季报基本面(净利同比、ROE、净利率)。
+
+        从当前季度往前最多回看 5 个季度，取第一个有数据的(应对季报披露滞后)。
+        best-effort：任何失败返回 {}，调用方降级。
+        """
+        market = self._market_for_symbol(symbol, plain_code)
+        if market not in {"sh", "sz"}:
+            return {}
+        code = f"{market}.{plain_code}"
+        now = datetime.now()
+        year, quarter = now.year, (now.month - 1) // 3 + 1
+        candidates: list[tuple[int, int]] = []
+        for _ in range(5):
+            candidates.append((year, quarter))
+            quarter -= 1
+            if quarter == 0:
+                quarter, year = 4, year - 1
+        for cand_year, cand_quarter in candidates:
+            try:
+                profit_rows = self._call_with_resilience(
+                    lambda y=cand_year, q=cand_quarter: self._query_financial_rows(self.bs.query_profit_data, code, y, q),
+                    action=f"fetch profit {code} {cand_year}Q{cand_quarter}",
+                )
+            except Exception:
+                continue
+            if not profit_rows:
+                continue
+            profit = profit_rows[-1]
+            try:
+                growth_rows = self._call_with_resilience(
+                    lambda y=cand_year, q=cand_quarter: self._query_financial_rows(self.bs.query_growth_data, code, y, q),
+                    action=f"fetch growth {code} {cand_year}Q{cand_quarter}",
+                )
+            except Exception:
+                growth_rows = []
+            growth = growth_rows[-1] if growth_rows else {}
+            return {
+                "roe": round(_to_float(profit.get("roeAvg")) * 100, 2),
+                "net_profit_yoy": round(_to_float(growth.get("YOYPNI")) * 100, 2),
+                "revenue_yoy": round(_to_float(growth.get("YOYNI")) * 100, 2),
+                "report_period": str(profit.get("statDate", "")).strip(),
+                "fundamental_ready": True,
+            }
+        return {}
+
+    def fetch_kline(
+        self,
+        *,
+        symbol: str,
+        plain_code: str,
+        frequency: str = "d",
+        start_date: str,
+        end_date: str,
+    ) -> list[dict[str, Any]]:
+        """通用多周期 K 线:frequency = d(日)/w(周)/30(30分钟)等。best-effort。
+
+        分钟线字段含 time、无 pctChg;日/周线含 turn/pctChg。统一返回原始字段 dict。
+        """
+        market = self._market_for_symbol(symbol, plain_code)
+        if market not in {"sh", "sz"}:
+            return []
+        code = f"{market}.{plain_code}"
+        if frequency in {"5", "15", "30", "60"}:
+            fields = "date,time,open,high,low,close,volume,amount"
+            adjustflag = "3"
+        else:
+            fields = "date,open,high,low,close,volume,amount,turn,pctChg"
+            adjustflag = "2"
+        return self._call_with_resilience(
+            lambda: self._query_kline(code, fields, start_date, end_date, frequency, adjustflag),
+            action=f"fetch {frequency} kline for {code}",
+        )
+
+    def _query_kline(
+        self, code: str, fields: str, start_date: str, end_date: str, frequency: str, adjustflag: str
+    ) -> list[dict[str, Any]]:
+        self._ensure_login()
+        result = self.bs.query_history_k_data_plus(
+            code,
+            fields,
+            start_date=self._normalize_date(start_date),
+            end_date=self._normalize_date(end_date),
+            frequency=frequency,
+            adjustflag=adjustflag,
+        )
+        if str(getattr(result, "error_code", "0")) != "0":
+            raise DataSourceError(f"BaoStock kline query failed: {getattr(result, 'error_msg', '?')}")
+        rows: list[dict[str, Any]] = []
+        while getattr(result, "next")() and getattr(result, "error_code", "0") == "0":
+            rows.append(dict(zip(getattr(result, "fields", []), getattr(result, "get_row_data")())))
+        return rows
+
+    def _query_financial_rows(self, query_fn: Any, code: str, year: int, quarter: int) -> list[dict[str, Any]]:
+        self._ensure_login()
+        result = query_fn(code=code, year=year, quarter=quarter)
+        if str(getattr(result, "error_code", "0")) != "0":
+            raise DataSourceError(f"BaoStock financial query failed: {getattr(result, 'error_msg', '?')}")
+        rows: list[dict[str, Any]] = []
+        while getattr(result, "next")() and getattr(result, "error_code", "0") == "0":
+            rows.append(dict(zip(getattr(result, "fields", []), getattr(result, "get_row_data")())))
+        return rows
 
     def fetch_stock_history_rows(
         self,
@@ -1229,15 +1393,86 @@ class BaiduFinanceDataSource:
     SUG_URL = "https://finance.pae.baidu.com/selfselect/sug"
     CONSTITUENTS_URL = "https://finance.pae.baidu.com/sapi/v1/constituents"
 
-    def __init__(self, timeout: int = 6, cache_ttl: float = 120.0, rows: int = 50, clock_fn: Any | None = None) -> None:
+    # 常见申万板块名->百度 block 码的种子映射(码稳定),即使 sug 被限流也能直接命中。
+    SEED_BLOCK_CODES = {
+        "半导体": "270100", "小金属": "240500", "电子化学品Ⅱ": "270600",
+        "能源金属": "240600", "玻璃玻纤": "610200", "其他电子Ⅱ": "270400",
+        "煤炭开采": "740100", "光伏设备": "630500",
+    }
+
+    def __init__(
+        self,
+        timeout: int = 6,
+        cache_ttl: float = 180.0,
+        rows: int = 50,
+        clock_fn: Any | None = None,
+        code_cache_path: str | Path | None = None,
+        min_interval: float = 0.25,
+    ) -> None:
         self.timeout = timeout
         self.cache_ttl = max(0.0, float(cache_ttl))
         self.rows = max(5, min(int(rows), 100))
         self.clock_fn = clock_fn or time.monotonic
-        self._code_cache: dict[str, str] = {}  # board name -> baidu block code ("" = no match)
+        # 请求节流:百度接口对高频敏感(易 403),两次请求间至少间隔 min_interval 秒。
+        self.min_interval = max(0.0, float(min_interval))
+        self._last_request_at = 0.0
+        # 熔断器:连续失败(403/空)达到阈值后,停打百度一段时间(冷却),避免持续 403
+        # 反而把 IP 限流续上,给百度恢复的喘息时间;期间一律返回旧缓存/空。
+        self._fail_count = 0
+        self._breaker_threshold = 4
+        self._breaker_cooldown = 600.0  # 秒
+        self._breaker_until = 0.0
+        # board name -> baidu block code。码稳定，持久化到磁盘并用种子表兜底，
+        # 这样 name->code 几乎不再调 sug，避免 sug 被限流(403)导致成分股全拿不到。
+        self._code_cache_path = Path(code_cache_path) if code_cache_path else (
+            Path(__file__).resolve().parents[2] / "data_cache" / "baidu_block_codes.json"
+        )
+        self._code_cache: dict[str, str] = dict(self.SEED_BLOCK_CODES)
+        self._load_code_cache()
+        self._failed_codes: set[str] = set()  # 本会话已失败的名字(不再重试，避免继续打 sug)
         self._cons_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
+    def _load_code_cache(self) -> None:
+        try:
+            if self._code_cache_path.exists():
+                data = json.loads(self._code_cache_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self._code_cache.update({str(k): str(v) for k, v in data.items() if str(v).strip()})
+        except Exception:
+            pass
+
+    def _save_code_cache(self) -> None:
+        try:
+            self._code_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self._code_cache_path.write_text(
+                json.dumps(self._code_cache, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    def _respect_rate_limit(self) -> None:
+        if self.min_interval <= 0:
+            return
+        now = time.monotonic()
+        elapsed = now - self._last_request_at
+        if self._last_request_at > 0 and elapsed < self.min_interval:
+            time.sleep(self.min_interval - elapsed)
+        self._last_request_at = time.monotonic()
+
+    def _breaker_open(self) -> bool:
+        return self._breaker_until > time.monotonic()
+
+    def _record_failure(self) -> None:
+        self._fail_count += 1
+        if self._fail_count >= self._breaker_threshold:
+            self._breaker_until = time.monotonic() + self._breaker_cooldown
+
+    def _record_success(self) -> None:
+        self._fail_count = 0
+        self._breaker_until = 0.0
+
     def _fetch_json(self, url: str, referer: str = "https://finance.baidu.com/") -> dict[str, Any]:
+        self._respect_rate_limit()
         request = urllib.request.Request(
             url,
             headers={"User-Agent": "Mozilla/5.0", "Referer": referer, "Accept": "application/json"},
@@ -1250,8 +1485,10 @@ class BaiduFinanceDataSource:
         key = str(board_name).strip()
         if not key:
             return ""
-        if key in self._code_cache:
+        if key in self._code_cache:  # 种子 + 已持久化(只存真实码)
             return self._code_cache[key]
+        if key in self._failed_codes:  # 本会话已失败，不再打 sug(避免被限流)
+            return ""
         code = ""
         try:
             data = self._fetch_json(
@@ -1269,7 +1506,11 @@ class BaiduFinanceDataSource:
                 code = str(picked.get("code", "")).strip()
         except Exception:
             code = ""
-        self._code_cache[key] = code
+        if code:
+            self._code_cache[key] = code
+            self._save_code_cache()  # 成功解析的码持久化，永久复用
+        else:
+            self._failed_codes.add(key)
         return code
 
     def fetch_board_constituents(self, board_name: str, board_type: str, *, live: bool = True) -> list[dict[str, Any]]:
@@ -1279,11 +1520,14 @@ class BaiduFinanceDataSource:
         if not live:
             # Cache-only mode (related-board enrichment): never block on a live call.
             return cached[1] if cached is not None else []
+        if self._breaker_open():
+            # 熔断打开期间:不再打百度(让其恢复),直接返回旧缓存/空。
+            return cached[1] if cached is not None else []
 
         code = self._resolve_block_code(board_name)
         if not code:
-            self._cons_cache[board_name] = (self.clock_fn(), [])
-            return []
+            # 解析不到板块码:保留上次成功结果(若有),不要用空覆盖。
+            return cached[1] if cached is not None else []
         url = (
             f"{self.CONSTITUENTS_URL}?market=ab&code={code}&financeType=block"
             f"&sortKey=marketValue&style=heatmap&rn={self.rows}&pn=0&finClientType=pc"
@@ -1293,6 +1537,12 @@ class BaiduFinanceDataSource:
             body = (((data.get("Result") or {}).get("list") or {}).get("body")) or []
         except Exception:
             body = []
+        if not body:
+            # 拉取失败/被限流(403)→ 记一次失败(累计触发熔断),并返回上次成功结果，
+            # 避免板块退化成只有领涨股(全高位)。
+            self._record_failure()
+            return cached[1] if cached is not None else []
+        self._record_success()
         rows: list[dict[str, Any]] = []
         for entry in body:
             raw = entry.get("rawData") or {}
@@ -1311,6 +1561,243 @@ class BaiduFinanceDataSource:
         return rows
 
 
+class SinaFinanceDataSource:
+    """新浪财经板块源（概念 + 行业，板块榜 + 成分股，一站式）。
+
+    新浪板块比腾讯细很多：概念约 175 个 ``gn_*`` 节点、行业约 84 个 ``hangye_*`` 节点。
+    ``newFLJK.php?param=class`` 给概念榜、``param=industry`` 给行业榜（名称/成分数/涨幅/
+    成交额/龙头股），``getHQNodeData`` 给该板块成分股。节点自带 code，取成分股无需
+    "名字→代码"模糊匹配，比百度更可靠。
+
+    实现 ``fetch_board_flow_rank`` / ``fetch_board_constituents`` /
+    ``fetch_market_context`` 三个鸭子方法，可直接放入 :class:`LiveSnapshotService`。
+    大盘上下文复用腾讯（一条指数 quote）。复用百度同构的熔断/限流/TTL 缓存。
+    """
+
+    CLASS_URL_BASE = "http://money.finance.sina.com.cn/q/view/newFLJK.php?param="
+    # board_type -> (param, 节点前缀)
+    _BOARD_PARAMS = {
+        "concept": ("class", "gn_"),
+        "industry": ("industry", "hangye_"),
+    }
+    NODE_URL = (
+        "http://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+        "Market_Center.getHQNodeData"
+    )
+
+    def __init__(
+        self,
+        timeout: int = 6,
+        cache_ttl: float = 180.0,
+        class_ttl: float = 120.0,
+        rows: int = 60,
+        min_amount: float = 5000_0000.0,  # 成交额下限(元)，过滤低流动性小板块去噪
+        clock_fn: Any | None = None,
+        market_source: Any | None = None,
+    ) -> None:
+        self.timeout = timeout
+        self.cache_ttl = max(0.0, float(cache_ttl))
+        self.class_ttl = max(0.0, float(class_ttl))
+        self.rows = max(5, min(int(rows), 100))
+        self.min_amount = max(0.0, float(min_amount))
+        self.clock_fn = clock_fn or time.monotonic
+        self.min_interval = 0.2
+        self._last_request_at = 0.0
+        # 熔断器：连续失败达阈值后停打一段时间，期间返回旧缓存/空。
+        self._fail_count = 0
+        self._breaker_threshold = 4
+        self._breaker_cooldown = 600.0
+        self._breaker_until = 0.0
+        # 概念/行业各自的 class 表缓存 + name->node 映射(按 board_type 区分)；成分股按 node 缓存。
+        self._class_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._name_to_node: dict[str, dict[str, str]] = {"concept": {}, "industry": {}}
+        self._cons_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._market_source = market_source
+
+    @staticmethod
+    def _board_type_of(sector_type: str) -> str:
+        return "concept" if "概念" in str(sector_type) else "industry"
+
+    # --- 韧性辅助（与百度同构）---
+    def _respect_rate_limit(self) -> None:
+        if self.min_interval <= 0:
+            return
+        now = time.monotonic()
+        elapsed = now - self._last_request_at
+        if self._last_request_at > 0 and elapsed < self.min_interval:
+            time.sleep(self.min_interval - elapsed)
+        self._last_request_at = time.monotonic()
+
+    def _breaker_open(self) -> bool:
+        return self._breaker_until > time.monotonic()
+
+    def _record_failure(self) -> None:
+        self._fail_count += 1
+        if self._fail_count >= self._breaker_threshold:
+            self._breaker_until = time.monotonic() + self._breaker_cooldown
+
+    def _record_success(self) -> None:
+        self._fail_count = 0
+        self._breaker_until = 0.0
+
+    def _fetch_text(self, url: str) -> str:
+        self._respect_rate_limit()
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"},
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            charset = response.headers.get_content_charset() or "gbk"
+            return response.read().decode(charset, errors="ignore")
+
+    # --- 板块榜（class/industry 表）---
+    def _load_class_table(self, board_type: str = "concept") -> list[dict[str, Any]]:
+        param, prefix = self._BOARD_PARAMS.get(board_type, self._BOARD_PARAMS["concept"])
+        cached = self._class_cache.get(board_type)
+        if cached is not None and (self.class_ttl <= 0 or (self.clock_fn() - cached[0]) <= self.class_ttl):
+            return cached[1]
+        if self._breaker_open():
+            return cached[1] if cached is not None else []
+        try:
+            text = self._fetch_text(self.CLASS_URL_BASE + param)
+            start = text.find("{")
+            end = text.rfind("}")
+            data = json.loads(text[start : end + 1]) if start >= 0 and end > start else {}
+        except Exception:
+            data = {}
+        if not data:
+            self._record_failure()
+            return cached[1] if cached is not None else []
+        self._record_success()
+        boards: list[dict[str, Any]] = []
+        name_to_node: dict[str, str] = {}
+        for node, raw in data.items():
+            node = str(node)
+            if not node.startswith(prefix):
+                continue
+            parts = str(raw).split(",")
+            if len(parts) < 13:
+                continue
+            name = parts[1].strip()
+            if not name:
+                continue
+            # 字段顺序：node,name,count,均价,?,板块涨幅,量,成交额,龙头码,龙头涨幅,龙头价,龙头价变,龙头名
+            boards.append(
+                {
+                    "node": node,
+                    "name": name,
+                    "count": _to_int(parts[2], 0),
+                    "change_pct": _to_float(parts[5]),
+                    "amount": _to_float(parts[7]),
+                    "leader_symbol": parts[8].strip(),
+                    "leader_change": _to_float(parts[9]),
+                    "leader_name": parts[12].strip(),
+                }
+            )
+            name_to_node[name] = node
+        if boards:
+            self._class_cache[board_type] = (self.clock_fn(), boards)
+            self._name_to_node[board_type] = name_to_node
+        return boards
+
+    def fetch_board_flow_rank(
+        self,
+        sector_type: str = "概念板块",
+        indicator: str = "今日",
+        count: int = 60,
+    ) -> list[BoardUniverseItem]:
+        board_type = self._board_type_of(sector_type)
+        boards = self._load_class_table(board_type)
+        # 过滤低流动性小板块去噪；若全被过滤掉则回退原始集合。
+        filtered = [b for b in boards if b["amount"] >= self.min_amount] or boards
+        filtered = sorted(filtered, key=lambda b: (b["change_pct"], b["amount"]), reverse=True)
+        items: list[BoardUniverseItem] = []
+        for idx, b in enumerate(filtered[: max(1, count)]):
+            items.append(
+                BoardUniverseItem(
+                    name=b["name"],
+                    rank=idx + 1,
+                    pct_change=b["change_pct"],
+                    net_inflow_amount=0.0,
+                    net_inflow_ratio=0.0,
+                    board_type=board_type,
+                    raw={
+                        "node": b["node"],
+                        "leader_pct_change": b["leader_change"],
+                        "leader_name": b["leader_name"],
+                        "leader_symbol": b["leader_symbol"],
+                        "amount": b["amount"],
+                    },
+                )
+            )
+        return items
+
+    # --- 成分股（getHQNodeData）---
+    def fetch_board_constituents(
+        self, board_name: str, board_type: str, *, live: bool = True
+    ) -> list[dict[str, Any]]:
+        cached = self._cons_cache.get(board_name)
+        if cached is not None and (self.cache_ttl <= 0 or (self.clock_fn() - cached[0]) <= self.cache_ttl):
+            return cached[1]
+        if not live:
+            return cached[1] if cached is not None else []
+        if self._breaker_open():
+            return cached[1] if cached is not None else []
+        bt = board_type if board_type in self._BOARD_PARAMS else "concept"
+        node = self._name_to_node.get(bt, {}).get(board_name)
+        if not node:
+            self._load_class_table(bt)  # 补全 name->node 映射
+            node = self._name_to_node.get(bt, {}).get(board_name)
+        if not node:
+            # 跨类型兜底：另一类型里找(防止 board_type 传错)。
+            for other in self._BOARD_PARAMS:
+                node = self._name_to_node.get(other, {}).get(board_name)
+                if node:
+                    break
+        if not node:
+            return cached[1] if cached is not None else []
+        url = (
+            f"{self.NODE_URL}?page=1&num={self.rows}&sort=changepercent&asc=0"
+            f"&node={node}&symbol=&_s_r_a=page"
+        )
+        try:
+            text = self._fetch_text(url)
+            body = json.loads(text) if text.strip().startswith("[") else []
+        except Exception:
+            body = []
+        if not body:
+            self._record_failure()
+            return cached[1] if cached is not None else []
+        self._record_success()
+        rows: list[dict[str, Any]] = []
+        for entry in body:
+            if not isinstance(entry, dict):
+                continue
+            rows.append(
+                {
+                    "名称": str(entry.get("name", "")).strip(),
+                    "代码": str(entry.get("code", entry.get("symbol", ""))).strip(),
+                    "涨跌幅": _to_float(entry.get("changepercent")),
+                    "换手率": _to_float(entry.get("turnoverratio")),
+                    "成交额": _to_float(entry.get("amount")),
+                }
+            )
+        rows.sort(key=lambda item: item.get("涨跌幅", 0.0), reverse=True)
+        self._cons_cache[board_name] = (self.clock_fn(), rows)
+        return rows
+
+    # --- 大盘上下文（复用腾讯指数 quote）---
+    def fetch_market_context(self) -> MarketContext:
+        try:
+            if self._market_source is None:
+                self._market_source = TencentFinanceDataSource(
+                    timeout=self.timeout, auto_constituents_from_history=False
+                )
+            return self._market_source.fetch_market_context()
+        except Exception:
+            return MarketContext()
+
+
 class LiveSnapshotService:
     """Build scoring snapshots from live market rows."""
 
@@ -1322,17 +1809,42 @@ class LiveSnapshotService:
         sector_type: str = "\u884c\u4e1a\u677f\u5757",
         indicator: str = "\u4eca\u65e5",
         top_n: int = 10,
+        scan_count: int | None = None,
     ) -> tuple[list[BoardSnapshot], MarketContext]:
-        universe = self.data_source.fetch_board_flow_rank(sector_type=sector_type, indicator=indicator, count=top_n)
+        # \u5148\u626b\u63cf\u66f4\u591a\u677f\u5757(\u9ed8\u8ba4\u7ea6 5\u00d7top_n\uff0c\u81f3\u5c1140),\u7528\u4e0d\u4f9d\u8d56\u6210\u5206\u80a1\u7684\u8f7b\u91cf\u4ee3\u7406\u5206\u9884\u6392\u5e8f\uff0c
+        # \u9009\u51fa\u5f3a\u5ea6\u9760\u524d\u7684 top_n\uff0c\u518d\u53ea\u5bf9\u8fd9\u51e0\u4e2a\u62c9\u6210\u5206\u80a1\u505a\u5b8c\u6574\u5feb\u7167\u3002\u8fd9\u6837\u65e2\u4e0d\u518d\u201c\u53ea\u53d6\u6da8\u5e45\u524dN\u3001
+        # \u6f0f\u6389\u6da8\u505c\u591a/\u8d44\u91d1\u5f3a\u7684\u677f\u5757\u201d\uff0c\u53c8\u4e0d\u589e\u52a0\u6210\u5206\u80a1\u8bf7\u6c42\u6570(\u6210\u5206\u80a1\u53ea\u62c9\u9009\u4e2d\u7684\u90a3\u51e0\u4e2a)\u3002
+        scan = max(top_n, scan_count or min(60, max(40, top_n * 5)))
+        universe = self.data_source.fetch_board_flow_rank(sector_type=sector_type, indicator=indicator, count=scan)
         market = self.data_source.fetch_market_context() if hasattr(self.data_source, "fetch_market_context") else MarketContext()
+        ranked = sorted(universe, key=self._universe_prelim_score, reverse=True)[:top_n]
         snapshots: list[BoardSnapshot] = []
-        for item in universe[:top_n]:
+        for item in ranked:
             constituents = []
             if hasattr(self.data_source, "fetch_board_constituents"):
                 constituents = self.data_source.fetch_board_constituents(item.name, item.board_type)
             snapshot = self._build_board_snapshot(item=item, constituents=constituents)
             snapshots.append(snapshot)
         return snapshots, market
+
+    def _universe_prelim_score(self, item: BoardUniverseItem) -> float:
+        """\u4e0d\u4f9d\u8d56\u6210\u5206\u80a1\u7684\u8f7b\u91cf\u5f3a\u5ea6\u4ee3\u7406\uff0c\u7528\u4e8e\u4ece\u5927\u5019\u9009\u6c60\u91cc\u7c97\u9009\u5f3a\u677f\u5757\u3002
+
+        \u7efc\u5408:\u677f\u5757\u6da8\u5e45 + \u4e3b\u529b\u51c0\u6d41\u5165 + \u4e0a\u6da8\u5bb6\u6570\u5360\u6bd4 + \u9886\u6da8\u80a1\u662f\u5426\u6da8\u505c\u3002\u4ec5\u7528\u817e\u8baf\u699c\u5355
+        \u5df2\u6709\u5b57\u6bb5\uff0c0 \u989d\u5916\u8bf7\u6c42\u3002\u771f\u6b63\u7684\u7cbe\u6392\u4ecd\u7531\u4e0b\u6e38\u7528\u771f\u5b9e\u6210\u5206\u80a1\u7b97\u51fa\u7684\u5f3a\u5ea6\u5206\u5b8c\u6210\u3002
+        """
+        raw = item.raw or {}
+        advancing = _to_int(raw.get("proxy_advancing_count"), 0)
+        declining = _to_int(raw.get("proxy_declining_count"), 0)
+        total = advancing + declining
+        advance_ratio = advancing / total if total else 0.0
+        score = 0.0
+        score += _clamp(max(item.pct_change, 0.0) / 6 * 40, 0, 40)
+        score += _clamp(item.net_inflow_amount / 8_0000_0000 * 25, 0, 25)
+        score += advance_ratio * 25
+        if _to_float(raw.get("leader_pct_change")) >= 9.8:
+            score += 10.0
+        return score
 
     def fetch_named_board_snapshot(
         self,
@@ -1387,11 +1899,17 @@ class LiveSnapshotService:
         limit_up_count = proxy_limit
         leading_stocks: list[LeadingStockSnapshot] = []
         turnover_amount = 0.0
+        real_limit_up = 0
+        real_strong_up = 0
 
         for row in constituents:
             pct_change = _to_float(_pick_first(row, "\u6da8\u8dcc\u5e45", "\u6da8\u8dcc", "\u6da8\u8dcc\u5e45:\u524d\u590d\u6743"))
             turnover_rate = _to_float(_pick_first(row, "\u6362\u624b\u7387", "\u6362\u624b"))
             stock_turnover_amount = _to_float(_pick_first(row, "\u6210\u4ea4\u989d", "\u6210\u4ea4\u91d1\u989d"))
+            if pct_change >= 9.8:
+                real_limit_up += 1
+            if pct_change >= 5:
+                real_strong_up += 1
             name = str(_pick_first(row, "\u540d\u79f0", "\u80a1\u7968\u540d\u79f0", default="")).strip()
             symbol = str(_pick_first(row, "\u4ee3\u7801", "\u80a1\u7968\u4ee3\u7801", "symbol", default="")).strip()
 
@@ -1435,11 +1953,20 @@ class LiveSnapshotService:
                 )
             )
 
+        # 用真实成分股统计覆盖腾讯的粗代理(代理把涨停数基本只记成 0/1，无法区分
+        # “涨停扩散”和“单核冲板”)。扩散度(advancing_count)仍用腾讯全板块 zgb，
+        # 因为百度成分股只取了市值前 50，统计上涨家数占比会偏窄。
+        if constituents:
+            limit_up_count = max(limit_up_count, real_limit_up)
+            strong_up_count = max(strong_up_count, real_strong_up)
+
+        # 保留全部成分股(而非只 top-20)，否则在 50 只的大板块里，低位补涨票(涨幅排在
+        # 20 名之后)会被截掉，开仓池又退化成只有高位龙头。下游展示/推荐各自再限制数量。
         leaders = sorted(
             leading_stocks,
             key=lambda stock: (stock.is_limit_up, stock.pct_change, stock.turnover_amount, stock.turnover_rate),
             reverse=True,
-        )[:5]
+        )[:60]
 
         return BoardSnapshot(
             name=item.name,
@@ -1467,3 +1994,82 @@ class LiveSnapshotService:
 
 def _clamp(value: float, minimum: float, maximum: float) -> float:
     return max(minimum, min(maximum, value))
+
+
+def _ema(values: list[float], period: int) -> list[float]:
+    if not values:
+        return []
+    k = 2.0 / (period + 1)
+    out = [values[0]]
+    for v in values[1:]:
+        out.append(out[-1] + k * (v - out[-1]))
+    return out
+
+
+def _compute_technicals(
+    closes: list[float], highs: list[float], lows: list[float], volumes: list[float]
+) -> dict[str, Any]:
+    """由日线计算 KDJ(9,3,3)/MACD(12,26,9)/低位放量/趋势反转信号。数据不足返回 tech_ready=False。"""
+    n = len(closes)
+    if n < 27 or len(highs) < n or len(lows) < n or len(volumes) < n:
+        return {"tech_ready": False}
+    # KDJ
+    k_prev, d_prev = 50.0, 50.0
+    k_series: list[float] = []
+    d_series: list[float] = []
+    j_last = 50.0
+    for i in range(n):
+        lo = min(lows[max(0, i - 8):i + 1])
+        hi = max(highs[max(0, i - 8):i + 1])
+        rsv = (closes[i] - lo) / (hi - lo) * 100 if hi > lo else 50.0
+        k_prev = 2 / 3 * k_prev + 1 / 3 * rsv
+        d_prev = 2 / 3 * d_prev + 1 / 3 * k_prev
+        k_series.append(k_prev)
+        d_series.append(d_prev)
+        j_last = 3 * k_prev - 2 * d_prev
+    kdj_golden = k_series[-2] <= d_series[-2] and k_series[-1] > d_series[-1]
+    kdj_low_golden = kdj_golden and k_series[-1] < 45
+    # MACD
+    ema12 = _ema(closes, 12)
+    ema26 = _ema(closes, 26)
+    dif = [a - b for a, b in zip(ema12, ema26)]
+    dea = _ema(dif, 9)
+    macd_golden = len(dif) >= 2 and dif[-2] <= dea[-2] and dif[-1] > dea[-1]
+    macd_above = dif[-1] > 0
+    # 低位放量:最新价处于近20日相对低位(<=40%) + 量比放大(>=1.5)
+    window = closes[-20:]
+    lo20, hi20 = min(window), max(window)
+    pos = (closes[-1] - lo20) / (hi20 - lo20) if hi20 > lo20 else 0.5
+    base_vol = sum(volumes[-6:-1]) / 5 if len(volumes) >= 6 else 0.0
+    vol_ratio = volumes[-1] / base_vol if base_vol > 0 else 1.0
+    low_vol = pos <= 0.4 and vol_ratio >= 1.5
+    # 趋势反转:前期偏弱(近10日跌)+(KDJ低位金叉 或 MACD金叉)+ 放量
+    recent10 = (closes[-1] / closes[-11] - 1) * 100 if n > 11 and closes[-11] > 0 else 0.0
+    reversal = recent10 < 0 and (kdj_low_golden or macd_golden) and vol_ratio >= 1.3
+    signals: list[str] = []
+    if kdj_low_golden:
+        signals.append("KDJ低位金叉")
+    elif kdj_golden:
+        signals.append("KDJ金叉")
+    if macd_golden:
+        signals.append("MACD金叉")
+    if macd_above:
+        signals.append("MACD水上")
+    if low_vol:
+        signals.append("低位放量")
+    if reversal:
+        signals.append("趋势反转迹象")
+    return {
+        "tech_ready": True,
+        "kdj_k": round(k_series[-1], 1),
+        "kdj_d": round(d_series[-1], 1),
+        "kdj_j": round(j_last, 1),
+        "kdj_golden_cross": bool(kdj_golden),
+        "macd_dif": round(dif[-1], 3),
+        "macd_dea": round(dea[-1], 3),
+        "macd_golden_cross": bool(macd_golden),
+        "macd_above_zero": bool(macd_above),
+        "low_position_volume": bool(low_vol),
+        "trend_reversal": bool(reversal),
+        "tech_signals": signals,
+    }
